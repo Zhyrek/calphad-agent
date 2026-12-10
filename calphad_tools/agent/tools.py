@@ -389,7 +389,7 @@ class ToolBox:
         refs: Dict[str, str] = {}
         try:                                   # '@last' / '@call:N' -> real paths (logged resolved)
             from ..recall import resolve_refs
-            args, refs = resolve_refs(self, args)
+            args, refs = resolve_refs(self, args, name)
         except ValueError as e:
             text, images, err = str(e), [], True
         else:

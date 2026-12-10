@@ -227,10 +227,27 @@ def parse_conditions(conditions: Dict, els: Sequence[str], unit: str = "K"):
     return conds, labels, varying, values
 
 
-def _w_to_x(db, els, conds, labels, values):
-    """Scalar mass-fraction conditions -> mole fractions (pycalphad's W conditions converge poorly)."""
+def _w_to_x(db, els, conds, labels, values, per_point: bool = False):
+    """Scalar mass-fraction conditions -> mole fractions (pycalphad's W conditions converge poorly).
+
+    per_point: also a varying W(EL) of a binary is converted, value by value: the condition becomes X(EL) with the
+    converted values while the label, axis and CSV column stay W(EL) (labels[W(EL)] is then the v.X(EL) variable)."""
     from pycalphad import variables as v
     wl = [lab for lab in labels if lab.startswith("W(")]
+    if per_point and len(wl) == 1 and len(values[wl[0]]) > 1 and len(els) == 2 and \
+            not any(lab.startswith("X(") for lab in labels):
+        lab = wl[0]
+        el = lab[2:-1]
+        bal = [e for e in els if e != el][0]
+        mass = {e: float(db.refstates.get(e, {}).get("mass", 0) or 0) for e in els}
+        w = np.asarray(values[lab], dtype=float)
+        if any(m <= 0 for m in mass.values()):
+            return None
+        x = (w / mass[el]) / (w / mass[el] + (1 - w) / mass[bal])
+        del conds[labels[lab]]
+        conds[v.X(el)], labels[lab] = x, v.X(el)
+        return (f"mass fractions converted to mole fractions point by point (pycalphad's W conditions converge "
+                f"poorly): {lab}={_fmt(w[0])}..{_fmt(w[-1])} -> X({el})={x[0]:.5f}..{x[-1]:.5f}")
     if not wl or any(len(values[lab]) > 1 for lab in wl) or any(lab.startswith("X(") for lab in labels):
         return None
     w = {lab[2:-1]: float(values[lab][0]) for lab in wl}
@@ -364,6 +381,59 @@ class _StoichDF:
 
     def __hash__(self):
         return id(self)
+
+
+# T0 with branch information, shared verbatim with the show_code generator (codegen_calc).  Two Gibbs-energy curves
+# can cross more than once (e.g. FCC/BCC in Fe alloys: the alpha/gamma and the gamma/delta crossings); pycalphad's
+# Newton search returns whichever root it reaches from the start temperature, so a T0 curve can jump to the other
+# crossing where its own root leaves the 298.15-6000 K search range (FeNi: 330 K at X(NI)=0.28, then 2174 K at 0.30).
+T0_CODE = r'''
+class T0Branch(T0):
+    """pycalphad's T0 (GM of the two phases equal) that also records d(GM1 - GM2)/dT at every root: its sign tells
+    which crossing of the two Gibbs-energy curves the root is."""
+
+    def __init__(self, phase_one, phase_two, wks):
+        super().__init__(phase_one, phase_two, wks)
+        self.slopes = {}
+
+    def compute_property(self, equilibrium_compsets, cur_conds, chemical_potentials):
+        from pycalphad.property_framework import JanssonDerivative, ModelComputedProperty
+        t0 = super().compute_property(equilibrium_compsets, cur_conds, chemical_potentials)
+        if np.isfinite(t0):
+            conds = dict(cur_conds)
+            conds[self.property_to_optimize] = t0
+            d = []
+            for cs in (self._phase_one, self._phase_two):
+                res = self.solver.solve([cs], conds)
+                gm = ModelComputedProperty("GM", cs.phase_record.phase_name)
+                d.append(JanssonDerivative(gm, self.property_to_optimize).compute_property([cs], conds,
+                                                                                         res.chemical_potentials))
+            self.slopes[float(t0)] = float(d[0] - d[1])
+        return t0
+
+
+def keep_t0_branch(arr, slopes):
+    """T0 values whose root lies on the other crossing (opposite sign of d(GM1 - GM2)/dT) than most points -> NaN:
+    there the requested crossing has no root in the search range.  Returns (array, number set to NaN)."""
+    a = np.asarray(arr, dtype=float)
+    sign = np.array([np.sign(slopes.get(float(t), 0.0)) if np.isfinite(t) else 0.0 for t in a.ravel()])
+    sign = sign.reshape(a.shape)
+    neg, pos = sign < 0, sign > 0
+    if not neg.any() or not pos.any():
+        return a, 0
+    if neg.sum() != pos.sum():
+        drop = pos if neg.sum() > pos.sum() else neg
+    else:                          # a tie: keep the lower-temperature crossing
+        drop = pos if np.median(a[neg]) <= np.median(a[pos]) else neg
+    return np.where(drop, np.nan, a), int(drop.sum())
+'''
+
+
+def _t0_namespace():
+    from pycalphad.property_framework import T0  # noqa: F401 - used by T0_CODE
+    ns = {"np": np, "T0": T0}
+    exec(T0_CODE, ns)  # noqa: S102
+    return ns
 
 
 def _label_of(p) -> str:
@@ -505,7 +575,9 @@ def parse_quantities(quantities: Sequence[str], els: Sequence[str], db, wks_fact
                     c1, c2 = find_first_compset(p1, wks), find_first_compset(p2, wks)
                     if c1 is None or c2 is None:
                         raise ValueError(f"could not find a starting configuration for {p1 if c1 is None else p2}")
-                    sp.prop = _Guarded(T0(c1, c2, None), f"T0({p1},{p2})")
+                    sp.kind = "t0"
+                    sp.t0 = _t0_namespace()["T0Branch"](c1, c2, None)
+                    sp.prop = _Guarded(sp.t0, f"T0({p1},{p2})")
             else:
                 sp.prop = _with_units(as_property(q), units)
                 _check_model_attrs(sp.prop)
@@ -783,7 +855,7 @@ def _order_composition_sets(wks, els, labels, columns, shape) -> str:
 def evaluate_quantities(db, els, phases, conditions, quantities, unit="K", pdens=None):
     """Core of equilibrium_property_plot.  Returns a dict with grid, columns, units, assemblages, ..."""
     conds, labels, varying, values = parse_conditions(conditions, els, unit)
-    wnote = _w_to_x(db, els, conds, labels, values)
+    wnote = _w_to_x(db, els, conds, labels, values, per_point=True)
     shape = tuple(len(values[lab]) for lab in varying)
     npts = int(np.prod(shape)) if shape else 1
     if npts > MAX_POINTS:
@@ -828,6 +900,12 @@ def evaluate_quantities(db, els, phases, conditions, quantities, unit="K", pdens
         for key, arr in res.items():
             arr = np.asarray(arr, dtype=float).reshape(shape) if shape else np.asarray(arr, dtype=float).reshape(())
             lab = _label_of(key)
+            if sp.kind == "t0" and "T" not in varying:
+                arr, n_off = _t0_namespace()["keep_t0_branch"](arr, sp.t0.slopes)
+                if n_off:
+                    notes.append(f"{lab}: at {n_off} point(s) the only root found was the OTHER crossing of the two "
+                                 "Gibbs-energy curves (opposite sign of d(GM1-GM2)/dT, e.g. a high-temperature "
+                                 "crossing) - set to NaN: no root of this T0 branch in 298.15-6000 K there")
             u = getattr(key, "display_units", "")
             if sp.units and sp.wildcard and str(u) != sp.units:
                 from pycalphad.property_framework.units import Q_
@@ -863,12 +941,19 @@ def evaluate_quantities(db, els, phases, conditions, quantities, unit="K", pdens
     assem_raw = _assemblages(wks, shape) if shape else _assemblages(wks, (1,)).reshape(())
     xs = [g for lab, g in grids.items() if lab.startswith("X(")]
     if xs and shape:
-        bad = np.sum(xs, axis=0) > 1 + 1e-9
-        if bad.any():
+        xsum = np.sum(xs, axis=0)
+        bad = xsum > 1 + 1e-9
+        edge = (np.abs(xsum - 1) <= 1e-9) & ~converged
+        if bad.any() or edge.any():
             assem_raw = assem_raw.copy()
             assem_raw[bad] = "(X sum > 1)"
+            assem_raw[edge] = "(balance = 0)"
+        if bad.any():
             notes.append(f"{int(bad.sum())} grid point(s) have mole fractions summing to > 1 (outside the "
-                         "composition triangle) - left as NaN")
+                         "composition triangle) - infeasible, skipped (NaN), not counted as failures")
+        if edge.any():
+            notes.append(f"{int(edge.sum())} grid point(s) lie on the edge where the balance element's fraction is "
+                         "exactly 0 and did not converge - left as NaN (stop the grid just inside, e.g. at 1e-6)")
     assem, dis_notes, ren = _merge_disordered(wks, db, phases, assem_raw)
     _merge_columns(columns, col_units, ren)
     notes = dis_notes + notes
@@ -1177,6 +1262,60 @@ def _write_netcdf(res, path, unit, attrs):
     return path
 
 
+def _latent_heat_gaps(res, unit) -> Tuple[List[str], List[str]]:
+    """HM.T (apparent heat capacity) is evaluated AT the grid points: the latent heat of a transition that falls
+    between two points is not in any value.  Compare the jump of HM between neighbouring temperatures with the
+    integral of HM.T over the interval.  Returns (warning lines, labels of the affected HM.T columns)."""
+    labs = [lab for lab in res["columns"] if re.fullmatch(r"H(M)?\.T", lab)]
+    if not labs or "T" not in res["axis_labels"] or not res["shape"]:
+        return [], []
+    shape, k = res["shape"], res["axis_labels"].index("T")
+    try:
+        with warnings.catch_warnings():
+            warnings.simplefilter("ignore")
+            hm = np.asarray(res["wks"].get("HM"), dtype=float).reshape(shape)
+    except Exception:  # noqa: BLE001 - a check only
+        return [], []
+    T = res["grids"]["T"]
+    assem = np.asarray(res["assemblages"], dtype=object)
+    out, hit = [], []
+    for lab in labs:
+        c = np.asarray(res["columns"][lab], dtype=float)
+        u = res["units"].get(lab) or "J/K/mol"
+        if u.replace(" ", "") not in ("J/K/mol", "J/mol/K"):
+            try:
+                from pycalphad.property_framework.units import Q_
+                c = Q_(c, u.replace("·", "*")).to("J/mol/K").magnitude
+            except Exception:  # noqa: BLE001
+                continue
+        d_h = np.diff(hm, axis=k)
+        dT = np.diff(T, axis=k)
+        c0, c1 = np.moveaxis(c, k, 0)[:-1], np.moveaxis(c, k, 0)[1:]
+        integ = np.moveaxis(0.5 * (c0 + c1), 0, k) * dT
+        a0 = np.moveaxis(np.moveaxis(assem, k, 0)[:-1], 0, k)
+        a1 = np.moveaxis(np.moveaxis(assem, k, 0)[1:], 0, k)
+        miss = d_h - integ
+        bad = np.isfinite(miss) & (np.abs(miss) > np.maximum(100.0, 0.25 * np.abs(d_h))) & (a0 != a1)
+        if not bad.any():
+            continue
+        hit.append(lab)
+        T0g = np.moveaxis(np.moveaxis(T, k, 0)[:-1], 0, k)
+        T1g = np.moveaxis(np.moveaxis(T, k, 0)[1:], 0, k)
+        sh = (lambda t: f"{t - KELVIN:g} °C") if _is_celsius(unit) else (lambda t: f"{t:g} K")
+        items = []
+        for ix in list(zip(*np.nonzero(bad)))[:4]:
+            items.append(f"HM {'+' if d_h[ix] > 0 else ''}{d_h[ix] / 1000:.2f} kJ/mol between {sh(T0g[ix])} and "
+                         f"{sh(T1g[ix])} ({a0[ix]} -> {a1[ix]}), of which {lab} accounts for {integ[ix] / 1000:.2f}")
+        more = int(bad.sum()) - len(items)
+        out.append(f"WARNING: {lab} (apparent heat capacity) misses the latent heat of {int(bad.sum())} phase "
+                   f"transition(s) that fall between grid points: " + "; ".join(items) + (f"; +{more} more" if more
+                                                                                          else "")
+                   + f". {lab} is evaluated at the grid points only, so its max/min above exclude these latent-heat "
+                   "peaks. Use step_map(vary='T', properties=['HM.T']) for the peak at the exact transition, or a "
+                   "finer T step around it.")
+    return out, hit
+
+
 # ---------------------------------------------------------------------------
 # tool 1: equilibrium properties
 # ---------------------------------------------------------------------------
@@ -1254,6 +1393,12 @@ def equilibrium_property_plot(tdb: str, elements: Sequence[str], conditions: Dic
             u = res["units"][lab]
             lines.append(f"  {lab} = {_fmt(float(arr))}{(' ' + u) if u else ''}")
         lines.append(f"  stable phases: {res['assemblages']}")
+    lh_lines, lh_labs = _latent_heat_gaps(res, unit)
+    for lab in lh_labs:
+        for i, ln in enumerate(lines):
+            if ln.startswith(f"  {lab} ") or ln.startswith(f"  {lab}:"):
+                lines[i] = ln + " (excludes latent heat between grid points - see WARNING)"
+    lines += lh_lines
     lines += res["notes"]
     if write_netcdf:
         out["nc"] = _write_netcdf(res, out_base + ".nc", unit, {"tdb": Path(tdb).name, "elements": " ".join(els),
@@ -1613,7 +1758,9 @@ def export_equilibrium_data(tdb: str, elements: Sequence[str], conditions: Dict,
         for e, arr in extra_arrs.items():
             base[e] = float(arr[idx])
         names = [p for p in phase_arr[idx] if p]
-        stable_counter["+".join(sorted(names)) or "(failed)"] += 1
+        xsum = sum(float(eq.coords[d].values[i]) for d, i in zip(cond_dims, idx) if d.startswith("X_"))
+        stable_counter["+".join(sorted(names)) or ("(X sum > 1)" if xsum > 1 + 1e-9 else
+                                                   "(balance = 0)" if abs(xsum - 1) <= 1e-9 else "(failed)")] += 1
         for vtx, pname in enumerate(phase_arr[idx]):
             if not pname:
                 continue
@@ -1648,6 +1795,16 @@ def export_equilibrium_data(tdb: str, elements: Sequence[str], conditions: Dict,
         lines += ylab
     lines.append("Stable phase assemblages (grid-point counts): " +
                  ", ".join(f"{k}: {v}" for k, v in stable_counter.most_common(20)))
+    if stable_counter.get("(X sum > 1)") or stable_counter.get("(balance = 0)"):
+        lines.append("  " + "; ".join(x for x in (
+            f"(X sum > 1): {stable_counter['(X sum > 1)']} grid point(s) outside the composition triangle (mole "
+            "fractions summing to more than 1) - infeasible, skipped (no rows), not failures"
+            if stable_counter.get("(X sum > 1)") else "",
+            f"(balance = 0): {stable_counter['(balance = 0)']} point(s) on the edge where the balance element's "
+            "fraction is exactly 0, not converged (stop the grid just inside, e.g. at 1e-6)"
+            if stable_counter.get("(balance = 0)") else "",
+            f"{stable_counter['(failed)']} other non-converged point(s)" if stable_counter.get("(failed)")
+            else "no other point failed to converge") if x))
     if eqplot:
         indep_x = [lab for lab in varying if lab.startswith("X(")]
         indep_p = [lab for lab in varying if lab in ("T", "P")]

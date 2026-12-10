@@ -1132,7 +1132,7 @@ def step_map(tdb: str, elements: Sequence[str], vary: str, start: float, stop: f
              properties: Optional[Sequence[str]] = None, plot: Optional[Sequence[str]] = None,
              phases=None, exclude_phases=None, phase_colors=None, rename_disordered: bool = True,
              pressure: float = 101325.0, title: Optional[str] = None, time_limit_s: float = 300.0,
-             dpi: int = 150) -> Dict:
+             dpi: int = 150, verify: bool = True) -> Dict:
     from pycalphad import variables as v
     from pycalphad.mapping import StepStrategy
     from pycalphad.property_framework import as_property
@@ -1255,6 +1255,10 @@ def step_map(tdb: str, elements: Sequence[str], vary: str, start: float, stop: f
         lost = sorted(set(r0[2]) - set(r1[2]))
         transitions.append({"at": round(r1[0], 6), "below_or_left": list(r0[2]), "above_or_right": list(r1[2]),
                             "appears_on_increase": gained, "disappears_on_increase": lost})
+    # StepStrategy can lose a composition set (e.g. a gamma' solvus reported too low): check against equilibrium()
+    from .step_check import verify_step
+    check = verify_step(db, sorted(els) + ["VA"], ph, conds, axis, axis_name, rows, transitions, lab, s_els,
+                        len(els), fmt=fmt_ax) if verify else {"lines": [], "bad_ranges": []}
 
     # plot
     panels = list(plot) if plot else ["NP"]
@@ -1295,6 +1299,14 @@ def step_map(tdb: str, elements: Sequence[str], vary: str, start: float, stop: f
         comp_s += (", " if comp_s else "") + (f"T={fx['T'] - KELVIN:g} °C" if tC else f"T={fx['T']:g} K")
     axes[0, 0].set_title(title or f"{'-'.join(_cap(e) for e in els)}  {comp_s}" +
                          ("" if run["finished"] else "  [PARTIAL]"), fontsize=11)
+    if check["bad_ranges"]:
+        disp = (lambda a: f"{a - KELVIN:.1f} °C" if tC else f"{a:.1f} K") if axis is v.T else (lambda a: f"{a:.4g}")
+        note = "; ".join(f"{' + '.join(e['below_or_left'])} -> {' + '.join(e['above_or_right'])} at {disp(e['at'])}"
+                         for r in check["bad_ranges"] for e in r["equilibrium_transitions"])
+        axes[0, 0].text(0.01, 0.99, "! step not the stable state from " + ", ".join(
+            f"{disp(r['from'])} to {disp(r['to'])}" for r in check["bad_ranges"]) +
+            (f"\nequilibrium(): {note}" if note else ""), transform=axes[0, 0].transAxes, ha="left", va="top",
+            fontsize=7.5, color="#b00000", bbox={"fc": "white", "ec": "#b00000", "alpha": 0.85, "pad": 2})
     fig.tight_layout()
     fig.savefig(out_png, dpi=dpi, bbox_inches="tight")
     plt.close(fig)
@@ -1305,23 +1317,33 @@ def step_map(tdb: str, elements: Sequence[str], vary: str, start: float, stop: f
     for r in regions:
         lines.append(f"  {fmt_ax(r['from'])} .. {fmt_ax(r['to'])}: {' + '.join(r['phases'])}")
     lines.append("Transitions:")
+    unconfirmed = {a for r in check["bad_ranges"] for a in r.get("step_transitions_not_confirmed", [])}
     for t in transitions:
+        if t["at"] in unconfirmed:
+            t["confirmed_by_equilibrium"] = False
         ch = []
         if t["appears_on_increase"]:
             ch.append(f"+{','.join(t['appears_on_increase'])}")
         if t["disappears_on_increase"]:
             ch.append(f"-{','.join(t['disappears_on_increase'])}")
         lines.append(f"  at {fmt_ax(t['at'])}: {' + '.join(t['below_or_left'])} -> {' + '.join(t['above_or_right'])}"
-                     f" ({'on heating' if axis is v.T else 'on increasing ' + axis_name}: {' '.join(ch)})")
+                     f" ({'on heating' if axis is v.T else 'on increasing ' + axis_name}: {' '.join(ch)})"
+                     + (" ** NOT confirmed by equilibrium(), see below" if t["at"] in unconfirmed else ""))
+    if verify:
+        lines.append(f"Check against pycalphad.equilibrium ({check.get('checked_points', 0)} points): "
+                     + ("the step result is the stable equilibrium at every checked point" if not check["bad_ranges"]
+                        else "PROBLEMS FOUND"))
+        lines += check["lines"]
     return {"png": out_png, "csv": csv_path, "regions": regions, "transitions": transitions,
-            "phases": phases_seen, "columns": cols, "mapping": run, "text": "\n".join(lines)}
+            "phases": phases_seen, "columns": cols, "mapping": run, "check": check, "text": "\n".join(lines)}
 
 
 # ---------------------------------------------------------------------------
 # Scheil
 # ---------------------------------------------------------------------------
-def _liquidus_start(db, comps, phases, comp_conds, liquid, tmax=4000.0) -> float:
-    """Lowest temperature on a coarse grid above which the alloy is fully liquid (+ margin)."""
+def _liquidus_start(db, comps, phases, comp_conds, liquid, tmax=4000.0, margin=30.0) -> float:
+    """Lowest temperature on a coarse grid above which the alloy is fully liquid (+ margin).  Grid points where
+    equilibrium did not converge (often at very high T) are skipped instead of counting as 'not liquid'."""
     from pycalphad import equilibrium, variables as v
     T = np.arange(600.0, tmax + 1, 25.0)
     with warnings.catch_warnings():
@@ -1331,12 +1353,42 @@ def _liquidus_start(db, comps, phases, comp_conds, liquid, tmax=4000.0) -> float
     NP = np.squeeze(eq.NP.values)
     liq = np.nansum(np.where(P == liquid, NP, 0.0), axis=-1)
     full = liq > 1 - 1e-8
-    if not full[-1]:
-        raise ValueError(f"alloy is not fully {liquid} even at {tmax} K; give start_temperature")
-    idx = len(full) - 1
-    while idx > 0 and full[idx - 1]:
-        idx -= 1
-    return float(T[idx] + 30.0)
+    conv = np.nonzero(np.isfinite(np.squeeze(eq.GM.values)))[0]
+    if not len(conv) or not full[conv[-1]]:
+        raise ValueError(f"alloy is not fully {liquid} at any converged temperature up to {tmax} K; "
+                         "give start_temperature")
+    k = len(conv) - 1
+    while k > 0 and full[conv[k - 1]]:
+        k -= 1
+    return float(T[conv[k]] + margin)
+
+
+def _check_fully_liquid(db, comps, phases, comp_conds, liquid, T0, temperature_unit) -> None:
+    """Scheil/equilibrium solidification must start fully liquid: a clear error (with the liquidus estimate)
+    instead of the scheil package's UnboundLocalError when start_temperature is below the liquidus."""
+    from pycalphad import equilibrium, variables as v
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore")
+        eq = equilibrium(db, comps, phases, {v.T: T0, v.P: 101325, v.N: 1, **comp_conds})
+    P = np.ravel(np.squeeze(eq.Phase.values))
+    NP = np.ravel(np.squeeze(eq.NP.values))
+    if not np.isfinite(np.squeeze(eq.GM.values)):
+        return                                   # not converged here: let the simulation try
+    fl = float(np.nansum(np.where(P == liquid, NP, 0.0)))
+    if fl > 1 - 1e-6:
+        return
+    tC = str(temperature_unit).upper().startswith("C")
+    shown = f"{T0 - KELVIN:g} °C" if tC else f"{T0:g} K"
+    stable = " + ".join(sorted({str(p) for p, n in zip(P, NP) if p and n > 1e-8}))
+    try:
+        Tl = _liquidus_start(db, comps, phases, comp_conds, liquid, margin=0.0)
+        est = (f" On a 25 K grid the alloy is fully {liquid} from {Tl:.0f} K ({Tl - KELVIN:.0f} °C) on, so the "
+               f"liquidus lies between {Tl - 25:.0f} and {Tl:.0f} K ({Tl - 25 - KELVIN:.0f}-{Tl - KELVIN:.0f} °C); start "
+               "above it, or omit start_temperature for the automatic start (liquidus + ~30 K).")
+    except ValueError:
+        est = " Omit start_temperature for the automatic start (liquidus + ~30 K)."
+    raise ValueError(f"start_temperature {shown} is below the liquidus: the alloy is only {fl * 100:.1f}% {liquid} "
+                     f"there (stable: {stable or 'nothing'}). Solidification must start fully liquid.{est}")
 
 
 @pcache.cached
@@ -1365,31 +1417,32 @@ def scheil_solidification(tdb: str, elements: Sequence[str], composition: Dict[s
     comps = sorted(els) + ["VA"]
     cc = {v.X(k): val for k, val in comp.items()}
     t0 = time.time()
-    T0 = _toK(start_temperature, temperature_unit) if start_temperature is not None else \
-        _liquidus_start(db, comps, ph, cc, liq)
+    if start_temperature is not None:
+        T0 = _toK(start_temperature, temperature_unit)
+        _check_fully_liquid(db, comps, ph, cc, liq, T0, temperature_unit)
+    else:
+        T0 = _liquidus_start(db, comps, ph, cc, liq)
     with warnings.catch_warnings():
         warnings.simplefilter("ignore")
-        sch = simulate_scheil_solidification(db, comps, ph, dict(cc), T0, step_temperature=step_temperature,
-                                             liquid_phase_name=liq, stop=stop)
-        eqs = simulate_equilibrium_solidification(db, comps, ph, dict(cc), T0, step_temperature=step_temperature,
-                                                  liquid_phase_name=liq) if include_equilibrium else None
+        try:
+            sch = simulate_scheil_solidification(db, comps, ph, dict(cc), T0, step_temperature=step_temperature,
+                                                 liquid_phase_name=liq, stop=stop)
+            eqs = simulate_equilibrium_solidification(db, comps, ph, dict(cc), T0, step_temperature=step_temperature,
+                                                      liquid_phase_name=liq) if include_equilibrium else None
+        except UnboundLocalError as e:   # scheil package: no liquid found at the start temperature
+            raise ValueError(f"the solidification simulation found no {liq} at the start temperature {T0:.1f} K; "
+                             "start above the liquidus (omit start_temperature for the automatic start)") from e
     tC = str(temperature_unit).upper().startswith("C")
     outdir, stem = _siblings(out_png)
     files = {"png": out_png}
-    for res in (sch, eqs):  # scheil names disordered states A2_BCC/A1_FCC; use BCC_A2/FCC_A1 if those exist
+    from .scheil_names import rename_disordered
+    merged_notes = {}
+    for res in (sch, eqs):  # scheil names disordered states A2_BCC/A1_FCC; use BCC_A2/FCC_A1 (merged if both form)
         if res is None:
             continue
-        present = {p for p, a in res.cum_phase_amounts.items() if a and a[-1] > 0}
-        ren = {}
-        for pname in list(res.phase_amounts):
-            m = re.fullmatch(r"([A-Z]\d+)_([A-Z]+)", pname)
-            alt = f"{m.group(2)}_{m.group(1)}" if m else None
-            if alt and alt in db.phases and alt not in present and alt not in ren.values():
-                ren[pname] = alt
-        for old_n, new_n in ren.items():
-            for d in (res.phase_amounts, res.cum_phase_amounts, res.phase_compositions):
-                if old_n in d:
-                    d[new_n] = d.pop(old_n)
+        for old_n, (new_n, how) in rename_disordered(res, db).items():
+            if how == "merged":
+                merged_notes[old_n] = new_n
 
     def df_out(res, name):
         df = res.to_dataframe(include_zero_phases=False)
@@ -1478,6 +1531,15 @@ def scheil_solidification(tdb: str, elements: Sequence[str], composition: Dict[s
         if s_sum["end_T_K"] is not None:
             txt.append(f"Scheil freezing range {(s_sum['first_solid_T_K'] or 0) - s_sum['end_T_K']:.1f} K "
                        f"vs equilibrium {(e_sum['first_solid_T_K'] or 0) - e_sum['end_T_K']:.1f} K")
+    if merged_notes:
+        def _ordered_of(dis):
+            return next((p for p, pp in db.phases.items() if pp.model_hints.get("disordered_phase") == dis
+                         and pp.model_hints.get("ordered_phase") == p), None)
+        txt.append("Note: " + "; ".join(
+            f"{o} (the disordered state of {_ordered_of(o) or 'an order/disorder model'}) is the same solution as "
+            f"{n}, so its amounts were merged into {n}" for o, n in merged_notes.items())
+            + ". To avoid the duplicate description, exclude_phases=" + str(sorted({_ordered_of(o) for o in merged_notes
+                                                                              if _ordered_of(o)})))
     return {"files": files, "scheil": s_sum, "equilibrium": e_sum, "liquid_phase": liq, "start_T_K": T0,
             "text": "\n".join(txt)}
 
@@ -1950,8 +2012,10 @@ def register(tb) -> None:  # noqa: C901 - flat list of tool definitions
         return r["text"] + "\nFiles:\n" + rel_files(r["files"]), [out]
 
     @tb.add("step_map",
-            "Step calculation with pycalphad StepStrategy: vary T (or X(EL) or P) at fixed other conditions. Exact "
-            "phase-transition points (phase appears/disappears) + CSV of phase fractions NP(phase), phase "
+            "Step calculation with pycalphad StepStrategy: vary T (or X(EL) or P) at fixed other conditions. "
+            "Phase-transition points as the step locates them (phase appears/disappears; the result is checked "
+            "against pycalphad.equilibrium and ranges where the step lost a phase are reported with the "
+            "equilibrium transition) + CSV of phase fractions NP(phase), phase "
             "compositions X(phase,EL), chemical potentials MU(EL) and system properties vs the stepped variable, "
             "and a PNG with one panel per `plot` entry.",
             {"tdb": S, "elements": STRS,
