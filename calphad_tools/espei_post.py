@@ -142,8 +142,28 @@ def _unpack(x) -> float:
         return float(x)
 
 
-def fitted_symbols(db, n_params: int, symbols: Optional[Sequence[str]] = None) -> List[str]:
-    """Column names of the trace, exactly as ESPEI orders them (see module docstring)."""
+def run_yaml_symbols(trace: Optional[str]) -> Optional[List[str]]:
+    """mcmc.symbols of the ESPEI input YAML in the trace's run directory (a symbol-subset run), if any."""
+    if not trace:
+        return None
+    d = Path(trace) if Path(trace).is_dir() else Path(trace).parent
+    for y in sorted(list(d.glob("*.yaml")) + list(d.glob("*.yml"))):
+        try:
+            import yaml
+            syms = ((yaml.safe_load(y.read_text()) or {}).get("mcmc") or {}).get("symbols")
+        except Exception:  # noqa: BLE001 - not an ESPEI YAML
+            continue
+        if syms:
+            return [str(x) for x in syms]
+    return None
+
+
+def fitted_symbols(db, n_params: int, symbols: Optional[Sequence[str]] = None,
+                   trace: Optional[str] = None) -> List[str]:
+    """Column names of the trace, exactly as ESPEI orders them (see module docstring).  Without ``symbols``,
+    mcmc.symbols of the run directory's YAML is used when there is one (runs that fit a subset)."""
+    if not symbols:
+        symbols = run_yaml_symbols(trace)
     if symbols:
         syms = sorted(str(s) for s in symbols)
         missing = [s for s in syms if s not in db.symbols]
@@ -604,7 +624,7 @@ def analyze_mcmc(trace: str, lnprob: str, tdb: str, out_prefix: str, *, burn_in:
     ch = load_chains(trace, lnprob)
     tr, lp = ch["trace"], ch["lnprob"]
     db = _load_db(tdb)
-    syms = fitted_symbols(db, tr.shape[2], symbols)
+    syms = fitted_symbols(db, tr.shape[2], symbols, trace)
     usage = symbol_usage(db, syms)
     burn, binfo = _burn(burn_in, lp)
     st = summarize_chains(tr, lp, syms, burn, thin)
@@ -714,7 +734,7 @@ def mcmc_to_tdb(tdb: str, trace: str, lnprob: str, output: str, *, statistic: st
     ch = load_chains(trace, lnprob)
     tr, lp = ch["trace"], ch["lnprob"]
     db = _load_db(tdb)
-    syms = fitted_symbols(db, tr.shape[2], symbols)
+    syms = fitted_symbols(db, tr.shape[2], symbols, trace)
     burn, binfo = _burn(burn_in, lp)
     vals = parameter_set(tr, lp, burn, statistic)
     usage = symbol_usage(db, syms)
@@ -815,7 +835,7 @@ def propagate_binary(tdb: str, trace: str, lnprob: str, elements: Sequence[str],
     ch = load_chains(trace, lnprob)
     tr, lp = ch["trace"], ch["lnprob"]
     base = _load_db(tdb)
-    syms = fitted_symbols(base, tr.shape[2], symbols)
+    syms = fitted_symbols(base, tr.shape[2], symbols, trace)
     els = mt._check_elements(base, elements)
     if len(els) != 2:
         raise ValueError("binary_diagram needs exactly 2 elements")
@@ -1006,7 +1026,7 @@ def propagate_property(tdb: str, trace: str, lnprob: str, elements: Sequence[str
     ch = load_chains(trace, lnprob)
     tr, lp = ch["trace"], ch["lnprob"]
     base = _load_db(tdb)
-    syms = fitted_symbols(base, tr.shape[2], symbols)
+    syms = fitted_symbols(base, tr.shape[2], symbols, trace)
     els = mt._check_elements(base, elements)
     ph = mt._select_phases(base, els, phases, None)
     _, _, varying, values = props.parse_conditions(conditions, els, temperature_unit)

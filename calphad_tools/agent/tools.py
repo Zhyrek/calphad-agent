@@ -167,6 +167,12 @@ class ToolBox:
         # (e.g. the reproduction notebook saved next to a phase diagram, see codegen); run before the listeners
         self.result_hooks: List[Callable[[Dict[str, Any], int], Optional[str]]] = []
         self.save_notebooks = bool(save_notebooks)    # auto-saved reproduction notebooks (config save_notebooks)
+        # folders that path arguments and resolved files must stay in (None = no limit, the chat agent's
+        # behaviour). The MCP server sets workdir + outputs + --allow-path: it runs outside the client's sandbox.
+        self.allowed_roots: Optional[List[Path]] = None
+        self.path_hint = ""                           # appended to the refusal (how to allow more)
+        self.tracebacks = True                        # error replies end with a short traceback
+        self.last_traceback = ""
         self._register_all()
 
     # ------------------------------------------------------------------ utils
@@ -178,7 +184,54 @@ class ToolBox:
     def p(self, path: str) -> str:
         """Resolve a user/LLM supplied path against the working directory."""
         pp = Path(os.path.expanduser(path))
-        return str(pp if pp.is_absolute() else (self.workdir / pp))
+        return self.check_path(str(pp if pp.is_absolute() else (self.workdir / pp)))
+
+    # ------------------------------------------------------------------ path policy
+    def path_allowed(self, path) -> bool:
+        """True when no limit is set, or the path (symlinks followed) lies in one of the allowed folders."""
+        if self.allowed_roots is None:
+            return True
+        try:
+            rp = Path(os.path.realpath(os.path.expanduser(str(path))))
+        except (OSError, ValueError):
+            return False
+        return any(rp == r or r in rp.parents for r in self.allowed_roots)
+
+    def check_path(self, path: str) -> str:
+        if not self.path_allowed(path):
+            raise PermissionError(self._outside_msg([str(path)]))
+        return path
+
+    def _outside_msg(self, paths: List[str]) -> str:
+        roots = ", ".join(str(r) for r in (self.allowed_roots or []))
+        return (f"path(s) outside the allowed folders: {', '.join(paths[:5])}. Allowed: {roots}. "
+                f"Copy the file into the working directory, or use a path inside it.{self.path_hint}")
+
+    def outside_paths(self, args: Any) -> List[str]:
+        """Path-like string arguments (with '/', '\\', '~' or '..') that resolve outside the allowed folders."""
+        if self.allowed_roots is None:
+            return []
+        bad: List[str] = []
+
+        def walk(v):
+            if isinstance(v, str):
+                s = v.strip()
+                if s and ("/" in s or "\\" in s or s.startswith("~") or s == ".." or re.match(r"^[A-Za-z]:", s)):
+                    pp = Path(os.path.expanduser(s))
+                    full = pp if pp.is_absolute() else self.workdir / pp
+                    # a glob pattern: check the fixed part before the first wildcard
+                    txt = str(full)
+                    cut = min([i for i in (txt.find(c) for c in "*?[") if i >= 0] or [len(txt)])
+                    if not self.path_allowed(txt[:cut] or "/"):
+                        bad.append(s)
+            elif isinstance(v, dict):
+                for x in v.values():
+                    walk(x)
+            elif isinstance(v, (list, tuple)):
+                for x in v:
+                    walk(x)
+        walk(args)
+        return bad
 
     def outp(self, name: Optional[str], default: str) -> str:
         if name:
@@ -187,13 +240,21 @@ class ToolBox:
                 pp = (self.out / pp) if len(pp.parts) == 1 else (self.workdir / pp)
         else:
             pp = self.out / default
+        self.check_path(str(pp.parent))
         pp.parent.mkdir(parents=True, exist_ok=True)
-        return str(pp)
+        return self.check_path(str(pp))
 
     def outdir(self, output_dir: Optional[str], default: str) -> Path:
         d = Path(self.p(output_dir)) if output_dir else self.out / default
+        self.check_path(str(d))
         d.mkdir(parents=True, exist_ok=True)
         return d
+
+    def espei_datasets(self, datasets_dir: str, tags=None, espei_input: Optional[str] = None):
+        """(folder to load, notes): the datasets with ESPEI tags applied (calphad_tools.espei_tags)."""
+        from ..espei_tags import prepare
+        return prepare(self.p(datasets_dir), tags, self.p(espei_input) if espei_input else None,
+                       cache_dir=str(self.out))
 
     def rel(self, path: str) -> str:
         try:
@@ -216,12 +277,12 @@ class ToolBox:
         Never substitutes a different file: a miss raises with 'did you mean' candidates."""
         path = self.p(name)
         if os.path.exists(path):
-            return path
+            return self.check_path(path)
         if not os.path.isabs(name):                  # a file this session wrote: <out>/name, or "out/..." given
             parts = Path(name).parts                   # relative to the output folder's parent
             for cand in (self.out / name, self.out.joinpath(*parts[1:]) if parts[:1] == (self.out.name,) else None):
                 if cand is not None and cand.exists():
-                    return str(cand)
+                    return self.check_path(str(cand))
         base = Path(name).name
         files = list(self._walk_files())
         hits = [h for h in files if Path(h).name == base]
@@ -231,7 +292,7 @@ class ToolBox:
             dbs = [h for h in files if Path(h).suffix.lower() in self._DB_EXTS]
             hits = [h for h in dbs if Path(h).stem == base] or [h for h in dbs if Path(h).stem.lower() == base.lower()]
         if len(hits) == 1:
-            return hits[0]
+            return self.check_path(hits[0])
         if len(hits) > 1:
             raise FileNotFoundError(f"{name} is ambiguous: {[self.rel(h) for h in hits]} - give the relative path")
         import difflib
@@ -332,7 +393,11 @@ class ToolBox:
         except ValueError as e:
             text, images, err = str(e), [], True
         else:
-            text, images, err = self._call(name, args)
+            outside = self.outside_paths(args)
+            if outside:
+                text, images, err = self._outside_msg(outside), [], True
+            else:
+                text, images, err = self._call(name, args)
             if refs:
                 text = "(" + ", ".join(f"{k} = {v}" for k, v in refs.items()) + ")\n" + text
         rec = {"time": time.strftime("%Y-%m-%dT%H:%M:%S", time.localtime(t0)), "tool": name, "args": args,
@@ -383,11 +448,16 @@ class ToolBox:
             msg = str(e)
             if "argument" in msg and ("unexpected" in msg or "missing" in msg or "positional" in msg):
                 return f"bad arguments for {name}: {e}\n{self.help_text(name)}", [], True
-            tb = traceback.format_exc(limit=3)
-            return f"TypeError: {e}\n{tb[-1500:]}", [], True
+            return f"TypeError: {e}" + self._tb_tail(), [], True
         except Exception as e:  # noqa: BLE001 - report every failure back to the model
-            tb = traceback.format_exc(limit=3)
-            return f"{type(e).__name__}: {e}\n{tb[-1500:]}", [], True
+            return f"{type(e).__name__}: {e}" + self._tb_tail(), [], True
+
+    def _tb_tail(self) -> str:
+        """The traceback appended to an error reply (off for the MCP server: the first line is what helps an agent;
+        the full traceback goes to its log instead)."""
+        tb = traceback.format_exc(limit=3)
+        self.last_traceback = tb
+        return "\n" + tb[-1500:] if self.tracebacks else ""
 
     def _flux_defaults(self) -> Dict[str, Any]:
         """FluxSettings defaults from [hpc] (agent config) and the Flux detection (cores per node, --bank form)."""
@@ -434,6 +504,7 @@ class ToolBox:
                   {"pattern": {"type": "string", "description": "glob, e.g. '**/*.tdb' or '*.pdf'"}}, ["pattern"])
         def list_files(pattern: str):
             hits = sorted(glob.glob(str(self.workdir / pattern), recursive=True))
+            hits = [h for h in hits if self.path_allowed(h)]
             hits = [h for h in hits if "/.venv/" not in h and "/." not in h[len(str(self.workdir)):]]
             return self.j([self.rel(h) for h in hits[:300]]) + ("" if len(hits) <= 300 else f"\n({len(hits)} total)"), []
 
@@ -506,14 +577,28 @@ class ToolBox:
         # (single binary/ternary/isopleth diagrams, step and G-x plots: see mapping_tools.py and props.py)
 
         @self.add("calculate_equilibrium", "Equilibrium at specific conditions (small grids only, <=60 points). "
-                  "Returns stable phases, their fractions and compositions.",
+                  "Returns stable phases, their fractions and compositions, GM and the chemical potentials MU of "
+                  "every component (activities on request). Unknown phases/elements, fractions outside 0..1 and "
+                  "an over- or under-specified composition are refused.",
                   {"tdb": S, "elements": STRS,
                    "conditions": {"type": "object", "description": "e.g. {\"T\": [1000, 1200], \"X(CR)\": 0.2, "
-                                  "\"P\": 101325}; T in temperature_unit"},
-                   "temperature_unit": UNIT, "phases": STRS}, ["tdb", "elements", "conditions", "temperature_unit"])
-        def calculate_equilibrium(tdb, elements, conditions, temperature_unit="K", phases=None):
-            r = calc.equilibrium_table(self._find_tdb(tdb), elements, conditions, unit=temperature_unit, phases=phases)
-            return self.j(r), []
+                                  "\"P\": 101325}; T in temperature_unit. Lists are EXPLICIT values; a range is "
+                                  "{\"start\": 800, \"stop\": 1400, \"step\": 100}. Compositions as X(EL) mole "
+                                  "fractions or W(EL) mass fractions (single values), all elements but one"},
+                   "temperature_unit": UNIT, "phases": STRS,
+                   "activities": {"type": "boolean", "description": "also activities, referred to the pure "
+                                  "elements in their stable state at the same T (default false)"},
+                   "format": {"type": "string", "enum": ["table", "json"],
+                              "description": "table (default): one line per stable phase; json: nested"}},
+                  ["tdb", "elements", "conditions", "temperature_unit"])
+        def calculate_equilibrium(tdb, elements, conditions, temperature_unit="K", phases=None,
+                                  activities: bool = False, format: str = "table"):
+            r = calc.equilibrium_table(self._find_tdb(tdb), elements, conditions, unit=temperature_unit,
+                                       phases=phases, activities=bool(activities))
+            r = {**r, "tdb": self.rel(r["tdb"])}
+            if str(format).lower() == "json":
+                return self.j(r), []
+            return calc.equilibrium_text(r, temperature_unit), []
 
         @self.add("merge_tdbs", "Merge 2+ TDB files (earlier = higher priority). Obvious differences are resolved "
                   "automatically; other conflicts are returned with ids and options. Present pending conflicts to "
@@ -526,20 +611,33 @@ class ToolBox:
                    "decisions": {"type": "object", "additionalProperties": {"type": "string"}},
                    "policy": {"type": "string", "enum": ["ask", "first", "last"]},
                    "tentative": {"anyOf": [B, {"type": "object"}],
-                                 "description": "true (default) | false | {mixing_per_atom: 50000, vacancy: 200000}"}},
+                                 "description": "true (default) | false | {mixing_per_atom: 50000, vacancy: 200000}"},
+                   "forget_decisions": {"type": "boolean", "description": "drop the decisions remembered from "
+                                        "earlier calls with the same input files (they are re-used otherwise)"}},
                   ["tdbs", "output"])
-        def merge_tdbs(tdbs, output, decisions=None, policy: str = "ask", tentative=None):
+        def merge_tdbs(tdbs, output, decisions=None, policy: str = "ask", tentative=None,
+                       forget_decisions: bool = False):
             paths = [self._find_tdb(t) for t in tdbs]
             key = "|".join(paths)
-            dec = {**self.merge_decisions.get(key, {}), **(decisions or {})}
-            self.merge_decisions[key] = dec
+            if forget_decisions:
+                self.merge_decisions.pop(key, None)
+            given = dict(decisions or {})
+            earlier = {k: v_ for k, v_ in self.merge_decisions.get(key, {}).items() if k not in given}
+            dec = {**earlier, **given}
             out = self.outp(output, "merged.tdb")
             r = merge.merge(paths, out, decisions=dec, policy=policy,
-                            tentative=self.tentative_default() if tentative is None else tentative)
+                            tentative=self.tentative_default() if tentative is None else tentative,
+                            check_keys=list(given), earlier=list(earlier))
+            self.merge_decisions[key] = dec              # only valid decisions are remembered (checked above)
+            head = ""
+            if earlier:
+                head = (f"re-used {len(earlier)} decision(s) from earlier calls with these files: "
+                        + ", ".join(f"{k} -> {v_}" for k, v_ in earlier.items())
+                        + " (forget_decisions=true starts over)\n")
             if not r["written"]:
-                return ("NOT WRITTEN - decisions needed. Ask the user (group parameter conflicts by subsystem).\n"
-                        + r["report"]), []
-            return (f"written {self.rel(out)}\nvalidation: {self.j(r['validation'])}\n\n{r['report']}"), []
+                return (head + "NOT WRITTEN - decisions needed. Ask the user (group parameter conflicts by "
+                        "subsystem).\n" + r["report"]), []
+            return (f"{head}written {self.rel(out)}\nvalidation: {self.j(r['validation'])}\n\n{r['report']}"), []
 
         # ------------------------------------------------ experimental data
         @self.add("read_document", "Read text from a PDF (optionally page range like '1-3,7'), a text file "
@@ -577,9 +675,21 @@ class ToolBox:
             png = expdata.render_pdf_page(fp, page, out)
             return f"rendered page {page} -> {self.rel(png)}", [png]
 
-        @self.add("view_image", "Look at an image file (e.g. to check a plot you made).", {"path": S}, ["path"])
-        def view_image(path: str):
-            return f"image {path}", [self.p(path)]
+        @self.add("view_image", "Look at an image file (e.g. to check a plot you made). A .pptx shows an "
+                  "approximate contact sheet of its slides (pictures at their positions, text, table boxes); "
+                  "a GIF shows its first frame (animate returns a frame strip).",
+                  {"path": S, "first_slide": {"type": "integer", "description": ".pptx: first slide of the sheet "
+                                              "(12 per sheet, default 1)"}}, ["path"])
+        def view_image(path: str, first_slide: int = 1):
+            fp = self._find_tdb(path)             # exact resolution with "did you mean" (not only for TDBs)
+            if Path(fp).suffix.lower() in (".pptx", ".potx"):
+                from ..pptx_utils import preview_sheet
+                out = self.outp(None, f"pptx_previews/{Path(fp).stem}_slides{int(first_slide)}.png")
+                return (f"slides of {self.rel(fp)} (approximate rendering: pictures and text placement only)",
+                        [preview_sheet(fp, out, first=int(first_slide or 1))])
+            if Path(fp).suffix.lower() not in (".png", ".jpg", ".jpeg", ".gif", ".webp", ".bmp", ".tif", ".tiff"):
+                raise ValueError(f"{self.rel(fp)} is not an image (PDF pages: view_pdf_page; text: read_document)")
+            return f"image {self.rel(fp)}", [fp]
 
         @self.add("parse_dataplot_exp", "Parse a Thermo-Calc DATAPLOT .exp file: axis labels, and for each DATASET "
                   "its id, title, comments and points. Use this to decide which phases each dataset represents.",

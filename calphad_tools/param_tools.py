@@ -1874,7 +1874,7 @@ def diagram_with_data_pair(tdb0: str, tdb1: str, elements: Sequence[str], datase
     from .espei_plot_tools import _consistent_legend, _load_datasets
     a, b = sorted(_el(e) for e in elements)
     comps = [a, b, "VA"]
-    datasets, _ = _load_datasets(datasets_dir)
+    datasets = _load_datasets(datasets_dir)[0]
     Ts = [t for d in datasets.all() if d.get("output") == "ZPF" and set(d["components"]) <= set(comps)
           for t in np.atleast_1d(d["conditions"]["T"])]
     lo = tmin if tmin is not None else (max(300.0, min(Ts) - 200) if Ts else 300.0)
@@ -1927,6 +1927,7 @@ def edit_text(r: Dict, tb=None, max_diff_lines: int = 60) -> str:
 
 
 def register(tb) -> None:  # noqa: C901 - flat list of tool definitions
+    from .espei_tags import ESPEI_INPUT_ARG, TAGS_ARG
     S = {"type": "string"}
     N = {"type": "number"}
     B = {"type": "boolean"}
@@ -1964,10 +1965,11 @@ def register(tb) -> None:  # noqa: C901 - flat list of tool definitions
             {"tdb": S, "edits": {"type": "array", "items": EDIT}, "output_tdb": S, "in_place": B,
              "compare": {**OBJ, "description": "{elements, tmin, tmax | temperature, temperature_unit, "
                                                "boundary_temperatures, phases}"},
-             "datasets_dir": S, "phase_models": S, "data_weights": OBJ, "update_twins": TWINS},
+             "datasets_dir": S, "phase_models": S, "data_weights": OBJ, "update_twins": TWINS,
+             "tags": TAGS_ARG, "espei_input": ESPEI_INPUT_ARG},
             ["tdb", "edits"])
     def edit_parameters(tdb, edits, output_tdb=None, in_place=False, compare=None, datasets_dir=None,
-                        phase_models=None, data_weights=None, update_twins=True):
+                        phase_models=None, data_weights=None, update_twins=True, tags=None, espei_input=None):
         t = tb._find_tdb(tdb)
         stem = Path(t).stem
         original = Path(t).read_text(encoding="utf-8", errors="replace")
@@ -1998,9 +2000,11 @@ def register(tb) -> None:  # noqa: C901 - flat list of tool definitions
             text.append(f"overlay: {tb.rel(png)}; shifts CSV: {tb.rel(str(Path(png).with_suffix('.csv')))}")
             images.append(png)
         if datasets_dir:
-            oc = objective_compare(orig_copy, r["tdb"], tb.p(datasets_dir),
+            dsd, tag_notes = tb.espei_datasets(datasets_dir, tags, espei_input)
+            oc = objective_compare(orig_copy, r["tdb"], dsd,
                                    tb.p(phase_models) if phase_models else None, data_weights)
             text.append(objective_text(oc))
+            text.extend(tag_notes)
         return "\n".join(text), images
 
     @tb.add("parameter_sensitivity",
@@ -2014,12 +2018,18 @@ def register(tb) -> None:  # noqa: C901 - flat list of tool definitions
              "conditions": {**OBJ, "description": "e.g. {\"T\": 1200, \"X(CR)\": 0.3}"},
              "properties": {**STRS, "description": "pycalphad properties, e.g. NP(FCC_A1), X(FCC_A1,CR), HM"},
              "rel_step": {**N, "description": "FD step / max(|p|, typical), default 0.01"},
-             "output_prefix": S, "background": B, "update_twins": TWINS}, ["tdb"])
+             "output_prefix": S, "background": B, "update_twins": TWINS,
+             "tags": TAGS_ARG, "espei_input": ESPEI_INPUT_ARG}, ["tdb"])
     def parameter_sensitivity(tdb, parameters=None, phase=None, datasets_dir=None, phase_models=None,
                               data_weights=None, elements=None, tmin=None, tmax=None, temperature_unit="K",
                               invariants=False, boundary_temperatures=None, conditions=None, properties=None,
-                              rel_step=0.01, output_prefix=None, background=None, update_twins=True):
+                              rel_step=0.01, output_prefix=None, background=None, update_twins=True, tags=None,
+                              espei_input=None):
         t = tb._find_tdb(tdb)
+        tag_notes = []
+        if datasets_dir:
+            dsd, tag_notes = tb.espei_datasets(datasets_dir, tags, espei_input)
+            datasets_dir = dsd
         pre = tb.outp(output_prefix, f"sensitivity_{Path(t).stem}/sens_{Path(t).stem}")
         kw = dict(tdb=t, out_prefix=pre, parameters=parameters, phase=phase,
                   datasets_dir=tb.p(datasets_dir) if datasets_dir else None,
@@ -2041,7 +2051,7 @@ def register(tb) -> None:  # noqa: C901 - flat list of tool definitions
         r = sensitivity(progress=lambda m, f=None, **k: tb.ui.progress(m), **kw)
         files = "\n".join(f"  {k}: {tb.rel(v)}" for k, v in r["files"].items())
         imgs = [r["files"][k] for k in ("tornado_png", "correlation_png") if k in r["files"]]
-        return f"{r['text']}\nFiles:\n{files}", imgs
+        return f"{r['text']}" + "".join("\n" + n for n in tag_notes) + f"\nFiles:\n{files}", imgs
 
     @tb.add("optimize_parameters",
             "Gradient-based fit of TDB parameters to ESPEI datasets: minimizes ESPEI's -lnL (least_squares 'trf' "
@@ -2056,19 +2066,23 @@ def register(tb) -> None:  # noqa: C901 - flat list of tool definitions
                                                "typical)"},
              "max_nfev": I, "time_limit_s": {**N, "description": "default 300 s when not in background"},
              "phase_models": S, "data_weights": OBJ, "output_tdb": S, "compare": B, "background": B,
-             "update_twins": TWINS}, ["tdb", "datasets_dir"])
+             "update_twins": TWINS, "tags": TAGS_ARG, "espei_input": ESPEI_INPUT_ARG}, ["tdb", "datasets_dir"])
     def optimize_parameters(tdb, datasets_dir, parameters=None, phase=None, method="least_squares", bounds=None,
                             prior_std=None, max_nfev=None, time_limit_s=None, phase_models=None, data_weights=None,
-                            output_tdb=None, compare=True, background=None, update_twins=True):
+                            output_tdb=None, compare=True, background=None, update_twins=True, tags=None,
+                            espei_input=None):
         t = tb._find_tdb(tdb)
         stem = Path(t).stem
         n = len(resolve_free_params(TDBText.read(t), parameters, phase))
-        npts = count_data_points(tb.p(datasets_dir))
+        dsd, tag_notes = tb.espei_datasets(datasets_dir, tags, espei_input)
+        npts = count_data_points(dsd)
         J = _jobs()
         if background is None:
             background = n > 3 or npts > 50
-        od = tb.outdir(None, f"optimize_{stem}")
-        kw = dict(tdb=t, datasets_dir=tb.p(datasets_dir), out_dir=str(od), parameters=parameters, phase=phase,
+        # one report folder per output TDB: a run with another output_tdb must not overwrite the tables and plots
+        # of an earlier run from the same input
+        od = tb.outdir(None, f"optimize_{stem}" + (f"_{Path(output_tdb).stem}" if output_tdb else ""))
+        kw = dict(tdb=t, datasets_dir=dsd, out_dir=str(od), parameters=parameters, phase=phase,
                   method=method, bounds=bounds, prior_std=prior_std, max_nfev=max_nfev, time_limit_s=time_limit_s,
                   phase_models=tb.p(phase_models) if phase_models else None, data_weights=data_weights,
                   compare=compare, output_tdb=tb.outp(output_tdb, f"optimize_{stem}/{stem}_optimized.tdb"),
@@ -2079,12 +2093,13 @@ def register(tb) -> None:  # noqa: C901 - flat list of tool definitions
                 jid = J.submit(tb, f"optimize {Path(t).name} ({n} parameters, {npts} data points)",
                                "calphad_tools.param_tools:optimize_job", kw)
                 return (f"started background job {jid}: {method}, {n} parameters, {npts} data points; outputs in "
-                        f"{tb.rel(str(od))}. Check with job_status / wait_job (stop_job keeps the best point)."), []
+                        f"{tb.rel(str(od))}. Check with job_status / wait_job (stop_job keeps the best point)."
+                        + "".join("\n" + n_ for n_ in tag_notes)), []
             note = "(background jobs unavailable: ran synchronously)\n"
         if kw["time_limit_s"] is None:
             kw["time_limit_s"] = 300.0
         r = optimize_job(progress=lambda m, f=None, **k: tb.ui.progress(m), **kw)
         fm = r["file_map"]
         imgs = [fm[k] for k in fm if k.startswith("diagram_")][:1] + [fm["history_png"]]
-        text = r["text"]
+        text = r["text"] + "".join("\n" + n_ for n_ in tag_notes)
         return note + text + "\nFiles:\n" + "\n".join(f"  {k}: {tb.rel(v)}" for k, v in fm.items()), imgs

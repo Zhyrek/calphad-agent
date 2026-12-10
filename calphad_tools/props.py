@@ -315,6 +315,57 @@ class _Guarded:
         return id(self)
 
 
+class _StoichDF:
+    """Driving force of a phase with no internal degrees of freedom in this system (a line compound): pycalphad's
+    DormantPhase cannot start it, but DF = sum_i x_i MU_i - GM(phase) per mole of atoms needs only its Gibbs energy
+    at T, P and the equilibrium chemical potentials.  > 0: the compound would precipitate."""
+
+    def __init__(self, db, els: Sequence[str], phase: str, label: str):
+        from pycalphad import Model
+        comps = sorted(set(els) | {"VA"})
+        mod = Model(db, comps, phase)
+        if any(len(c) != 1 for c in mod.constituents):
+            raise ValueError(f"could not find a starting configuration for {phase}")
+        self.db, self.phase, self.comps = db, phase, comps
+        self.els = sorted(e for e in els if e != "VA")
+        self.label = self.display_name = label
+        self.shape = tuple()
+        self.implementation_units = self.display_units = "J/mol"
+        self.failures = 0
+        self._cache: Dict[tuple, tuple] = {}
+
+    def _g(self, T: float, P: float):
+        key = (round(T, 6), round(P, 3))
+        if key not in self._cache:
+            from pycalphad import calculate
+            with warnings.catch_warnings():
+                warnings.simplefilter("ignore")
+                r = calculate(self.db, self.comps, self.phase, T=T, P=P, N=1, output="GM")
+            g = float(np.asarray(r.GM.values).ravel()[0])
+            xs = np.asarray(r.X.values).reshape(-1, len(r.component))[0]
+            xd = {str(c): float(x) for c, x in zip(r.component.values, xs)}
+            self._cache[key] = (g, np.array([xd.get(e, 0.0) for e in self.els]))
+        return self._cache[key]
+
+    def compute_property(self, compsets, cur_conds, chemical_potentials):
+        from pycalphad import variables as v
+        try:
+            T = float(cur_conds[v.T])
+            P = float(cur_conds.get(v.P, 101325.0))
+            g, x = self._g(T, P)
+            mu = np.asarray(chemical_potentials, dtype=float)[:len(self.els)]
+            return float(np.dot(x, mu) - g)
+        except Exception:  # noqa: BLE001
+            self.failures += 1
+            return np.nan
+
+    def __str__(self):
+        return self.label
+
+    def __hash__(self):
+        return id(self)
+
+
 def _label_of(p) -> str:
     from pycalphad import variables as v
     from pycalphad.property_framework import JanssonDerivative
@@ -426,11 +477,15 @@ def parse_quantities(quantities: Sequence[str], els: Sequence[str], db, wks_fact
                     _check_phase(db, ph)
                     dp = DormantPhase(ph, wks)
                     if dp._compset is None:
-                        raise ValueError(f"could not find a starting configuration for {ph}")
-                    dfp = DrivingForce(ph)
-                    if units:
-                        dfp.display_units = units
-                    sp.prop = _Guarded(dp(dfp), f"DF({ph})")
+                        # a line compound (no internal degrees of freedom): DF from its GM and the potentials
+                        if units and units.replace(" ", "") not in ("J/mol",):
+                            raise ValueError(f"DF({ph}) of a stoichiometric phase is in J/mol (no other units)")
+                        sp.prop = _StoichDF(db, els, ph, f"DF({ph})")
+                    else:
+                        dfp = DrivingForce(ph)
+                        if units:
+                            dfp.display_units = units
+                        sp.prop = _Guarded(dp(dfp), f"DF({ph})")
                 elif m_meta:
                     which, ph, inner = m_meta.groups()
                     _check_phase(db, ph)

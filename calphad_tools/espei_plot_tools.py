@@ -26,11 +26,33 @@ STRS = {"type": "array", "items": {"type": "string"}}
 
 
 def _load_datasets(directory: str):
+    """(datasets, files loaded, skipped "file: reason" lines): an invalid file is skipped (and reported by the
+    caller) instead of failing the whole plot; check_espei_datasets explains each problem in detail."""
+    import os
     from espei.datasets import load_datasets, recursive_glob
     files = recursive_glob(directory, "*.json")
     if not files:
         raise FileNotFoundError(f"no ESPEI *.json datasets under {directory}")
-    return load_datasets(files), len(files)
+    try:
+        return load_datasets(files), len(files), []
+    except Exception:  # noqa: BLE001 - find the bad file(s)
+        good, skipped = [], []
+        for f in files:
+            try:
+                load_datasets([f])
+                good.append(f)
+            except Exception as e:  # noqa: BLE001
+                skipped.append(f"{os.path.relpath(f, directory)}: {type(e).__name__}: {str(e)[:160]}")
+        if not good:
+            raise ValueError("no valid ESPEI dataset under " + directory + ":\n" + "\n".join(skipped[:10]))
+        return load_datasets(good), len(good), skipped
+
+
+def _skipped_note(skipped) -> str:
+    if not skipped:
+        return ""
+    return (f"\nWARNING: {len(skipped)} invalid dataset file(s) skipped (check_espei_datasets explains):\n"
+            + "\n".join("  " + s for s in skipped[:8]) + ("\n  ..." if len(skipped) > 8 else ""))
 
 
 class _PhaseColors(dict):
@@ -123,7 +145,7 @@ def _ternary_with_data(tb, els, datasets_dir, tdb, T_K, off, phases, output_png,
         label_regions = shaded and bool(tdb)
     if label_regions and not tdb:
         raise ValueError("label_regions needs a tdb")
-    datasets, nfiles = _load_datasets(tb.p(datasets_dir))
+    datasets, nfiles, skipped = _load_datasets(tb.p(datasets_dir))
     eqs = zpf_equilibria(datasets, els, T_K, T_tolerance)
     data_phases = {ph for eq in eqs for ph, _ in eq["phases"]}
     ph = [p.upper() for p in phases] if phases else None
@@ -187,10 +209,12 @@ def _ternary_with_data(tb, els, datasets_dir, tdb, T_K, off, phases, output_png,
     return (f"saved {', '.join(tb.rel(f) for f in files)}: {nfiles} dataset files loaded; {len(eqs)} ZPF "
             f"equilibria of {a}-{b}-{c} within {T_tolerance:g} K of {T_K:.2f} K ({n['tielines']} tie-lines, "
             f"{n['single']} single points of broken tie-lines, {n['triangles']} tie-triangles)"
-            + ("" if tdb else " (no TDB: data only)") + "\n" + orientation_text("ternary", els) + note), [out]
+            + ("" if tdb else " (no TDB: data only)") + "\n" + orientation_text("ternary", els) + note
+            + _skipped_note(skipped)), [out]
 
 
 def register(tb) -> None:
+    from .espei_tags import ESPEI_INPUT_ARG, TAGS_ARG
     @tb.add("plot_diagram_with_data",
             "Phase diagram with experimental ESPEI ZPF datasets overlaid: binary T-x (espei dataplot) or ternary "
             "isotherm (3 elements + temperature; ZPF points within T_tolerance, tie-lines as segments). Omit tdb to "
@@ -248,7 +272,7 @@ def register(tb) -> None:
         # x axis = X(b): binplot maps X(b), and ESPEI's dataplot converts each data point to X(b) by mass balance
         # (datasets store only the independent component), so the points follow the orientation
         conds = {v.P: 101325, v.T: (lo, hi, 10), v.X(b): (0, 1, 0.02), v.N: 1}
-        datasets, nfiles = _load_datasets(tb.p(datasets_dir))
+        datasets, nfiles, skipped = _load_datasets(tb.p(datasets_dir))
         fig, ax = plt.subplots(figsize=(7.5, 5.2))
         ph = [p.upper() for p in phases] if phases else None
         with warnings.catch_warnings():
@@ -307,7 +331,8 @@ def register(tb) -> None:
         files = _save(fig, out, formats, label_regions, shaded)
         return (f"saved {', '.join(tb.rel(f) for f in files)}: {nfiles} dataset files loaded, {n_pts} ZPF points "
                 f"in {a}-{b}" + ("" if tdb else " (no TDB: data only)") + "\n"
-                + orientation_text("binary", [a, b], f"mole fraction {b.capitalize()}") + note), [out]
+                + orientation_text("binary", [a, b], f"mole fraction {b.capitalize()}") + note
+                + _skipped_note(skipped)), [out]
 
     @tb.add("plot_parameter_vs_data",
             "Compare a TDB's endmember or interaction property with ESPEI thermochemical datasets "
@@ -315,10 +340,10 @@ def register(tb) -> None:
             "(endmember) or [[\"CR\",\"NI\"],\"VA\"] (interaction). output e.g. HM_FORM, SM_FORM, CPM_FORM, "
             "HM_MIX, SM_MIX. Endmembers are plotted vs T; interactions vs composition.",
             {"tdb": S, "elements": STRS, "phase": S, "configuration": {"type": "array"}, "output": S,
-             "datasets_dir": S, "output_png": S},
+             "datasets_dir": S, "output_png": S, "tags": TAGS_ARG, "espei_input": ESPEI_INPUT_ARG},
             ["tdb", "elements", "phase", "configuration", "output"])
     def plot_parameter_vs_data(tdb, elements, phase, configuration, output, datasets_dir: Optional[str] = None,
-                               output_png: Optional[str] = None):
+                               output_png: Optional[str] = None, tags=None, espei_input=None):
         from espei.plot import plot_endmember, plot_interaction
         from .calc import get_db
         db = get_db(tb._find_tdb(tdb))
@@ -328,7 +353,12 @@ def register(tb) -> None:
         comps = sorted({e.upper() for e in elements} | {"VA"})
         cfg = [[s.upper() for s in c] if isinstance(c, list) else c.upper() for c in configuration]
         cfg_t = tuple(tuple(c) if isinstance(c, list) else c for c in cfg)
-        datasets = _load_datasets(tb.p(datasets_dir))[0] if datasets_dir else None
+        tag_notes = []
+        if datasets_dir:
+            dsd, tag_notes = tb.espei_datasets(datasets_dir, tags, espei_input)
+            datasets = _load_datasets(dsd)[0]
+        else:
+            datasets = None
         is_interaction = any(isinstance(c, list) and len(c) > 1 for c in cfg)
         fig, ax = plt.subplots(figsize=(7, 4.8))
         with warnings.catch_warnings():
@@ -342,7 +372,8 @@ def register(tb) -> None:
         fig.savefig(out, dpi=150, bbox_inches="tight")
         plt.close(fig)
         return (f"saved {tb.rel(out)} ({'interaction' if is_interaction else 'endmember'} {phase}({label}) "
-                f"{output.upper()}; {'with' if datasets else 'without'} datasets)"), [out]
+                f"{output.upper()}; {'with' if datasets else 'without'} datasets)"
+                + "".join("\n" + n for n in tag_notes)), [out]
 
     @tb.add("convert_composition",
             "Convert an alloy composition between wt%, weight fraction, at% and mole fraction (any number of "

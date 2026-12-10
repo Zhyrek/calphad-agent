@@ -240,7 +240,8 @@ def test_bad_phase_name_suggests(tb):
 
 
 # ------------------------------------------------------------------------------------------------ resolve_tdb_symbol
-def test_resolve_defined_function(tb):
+def test_resolve_defined_function(tb, monkeypatch, tmp_path):
+    monkeypatch.setenv("CALPHAD_AGENT_CACHE", str(tmp_path / "no-cache"))   # no downloaded SGTE unaries
     text = _call(tb, "resolve_tdb_symbol", {"name": "gfccfe", "search_paths": ["tdbs"]})
     assert "GFCCFE: defined in 5 place(s)" in text
     assert "DEFINED tdbs/FeW-15Jac-static.tdb:84 [298.15-1811-6000]" in text

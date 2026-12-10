@@ -68,7 +68,7 @@ def _db(path):
 def test_calculation_tools_accept_dat(tb):
     r = json.loads(call(tb, "calculate_equilibrium", {"tdb": "Kaye_Pd-Ru-Tc-Mo.dat", "elements": ["MO", "RU"],
                                                       "conditions": {"T": 2500, "X(RU)": 0.5},
-                                                      "temperature_unit": "K"}))
+                                                      "temperature_unit": "K", "format": "json"}))
     assert r["points"][0]["stable_phases"]
     info = json.loads(call(tb, "tdb_info", {"tdb": "Viitala.dat"}))
     assert "LIQUIDSOLN" in info["not_expressible_in_TDB"] and "CU" in info["elements"]

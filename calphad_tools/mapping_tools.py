@@ -364,6 +364,49 @@ def _classify_binary(db, comps, phases, els, inv: Dict, lines, is_liquid: Callab
     return {"type": kind, "reaction_on_cooling": reaction, "classified_by": how}
 
 
+def _congruent_points(lines, els, is_liquid: Callable[[str], bool], dx: float = 0.01, end: float = 0.02) -> List[Dict]:
+    """Congruent points of a binary T-x diagram: a two-phase region whose two phase compositions meet at an
+    interior composition at the region's highest (congruent melting / transformation) or lowest temperature
+    (azeotrope-like minimum).  Found from the traced ZPF lines; pure-element ends are not reported."""
+    b = els[1]
+    best: Dict[Tuple[str, ...], Dict] = {}
+    t_range: Dict[Tuple[str, ...], List[float]] = {}
+    for ln in lines:
+        if len(ln["phases"]) != 2:
+            continue
+        key = tuple(sorted(ln["phases"]))
+        for p in ln["points"]:
+            ph = dict((n, X) for n, X in p["phases"])
+            if len(ph) != 2:
+                continue
+            xs = [ph[n][b] for n in key if n in ph]
+            if len(xs) != 2:
+                continue
+            tr = t_range.setdefault(key, [np.inf, -np.inf])
+            tr[0], tr[1] = min(tr[0], p["T"]), max(tr[1], p["T"])
+            gap, xm = abs(xs[0] - xs[1]), 0.5 * (xs[0] + xs[1])
+            if gap < dx and end < xm < 1 - end:
+                cur = best.get(key)
+                if cur is None or gap < cur["gap"]:
+                    best[key] = {"gap": gap, "T": p["T"], "x": xm}
+    out = []
+    for key, c in best.items():
+        lo, hi = t_range[key]
+        if abs(c["T"] - hi) <= max(1.0, 0.002 * hi):
+            kind = "maximum"
+        elif abs(c["T"] - lo) <= max(1.0, 0.002 * lo):
+            kind = "minimum"
+        else:
+            continue                                  # compositions only touch mid-way: not a congruent point
+        liq = [n for n in key if is_liquid(n)]
+        solid = [n for n in key if not is_liquid(n)]
+        what = ("congruent melting of " + solid[0]) if (liq and solid and kind == "maximum") else \
+            (f"congruent {kind} {key[0]} / {key[1]}")
+        out.append({"type": what, "phases": list(key), "T_K": round(c["T"], 2), "T_C": round(c["T"] - KELVIN, 2),
+                    f"X({b})": round(c["x"], 5)})
+    return sorted(out, key=lambda r: -r["T_K"])
+
+
 # ---------------------------------------------------------------------------
 # map_phase_diagram
 # ---------------------------------------------------------------------------
@@ -645,6 +688,8 @@ def map_phase_diagram(tdb: str, elements: Sequence[str], out_png: str, *, tmin: 
                     "duplicate_lines_dropped": res.get("duplicate_lines_dropped", 0)},
         "mapping_check": mc.report_json(check) if check else _iso_check_json(iso, check_mapping),
         "regions": res["regions"], "invariants": res["invariants"], "files": files,
+        **({"congruent_points": _congruent_points(res["lines"], els, lambda p: _is_liquid(db, p))}
+           if kind == "binary" and not mu_el else {}),
         "renamed_when_disordered": dict(lab.renamed), "style": style,
         "hash_seed": hashseed_current(),    # PYTHONHASHSEED of the mapping (which lines get traced depends on it)
     }
@@ -1051,6 +1096,9 @@ def _map_text(summary: Dict, U: _Units) -> str:
                              for n in sorted(inv["phases"], key=lambda n: inv["compositions"][n][els[1]]))
             out.append(f"  {inv.get('type', '?')}: {inv.get('reaction_on_cooling', '')} at {inv['T_K']:.2f} K "
                        f"({inv['T_C']:.2f} °C); {comp}")
+        for c in summary.get("congruent_points") or []:
+            out.append(f"  {c['type']} at {c['T_K']:.2f} K ({c['T_C']:.2f} °C), X({els[1]})="
+                       f"{c[f'X({els[1]})']:.4f} (from the traced lines)")
     elif summary["kind"] == "ternary":
         els = summary["elements"]
         out.append(f"Three-phase tie-triangles ({len(invs)}):")

@@ -151,7 +151,7 @@ def _gm_liquid(tb, tdb="CrNi-06Hal.tdb"):
     import json
     r = json.loads(call(tb, "calculate_equilibrium", {"tdb": tdb, "elements": ["CR", "NI"], "phases": ["LIQUID"],
                                                       "conditions": {"T": 2200, "X(CR)": 0.5},
-                                                      "temperature_unit": "K"}))
+                                                      "temperature_unit": "K", "format": "json"}))
     return r["points"][0]["GM_J_per_mol"]
 
 

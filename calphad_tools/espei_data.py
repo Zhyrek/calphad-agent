@@ -1483,6 +1483,7 @@ def _write_pptx(path: str, tdb: str, summary, skipped, images) -> str:
 # agent tools
 # ---------------------------------------------------------------------------
 def register(tb) -> None:
+    from .espei_tags import ESPEI_INPUT_ARG, TAGS_ARG
     S = {"type": "string"}
     N = {"type": "number"}
     B = {"type": "boolean"}
@@ -1621,14 +1622,15 @@ def register(tb) -> None:
             "residual CSVs, parity plots, histograms, binary ZPF overlays coloured by driving force, optional PPTX.",
             {"tdb": S, "datasets_dir": S, "elements": STRS, "phase_models": S, "output_prefix": S,
              "data_weights": {"type": "object", "description": "ESPEI mcmc data_weights, e.g. {\"ZPF\": 1, \"HM\": 1}"},
-             "diagram": B, "pptx": B}, ["tdb", "datasets_dir"])
+             "diagram": B, "pptx": B, "tags": TAGS_ARG, "espei_input": ESPEI_INPUT_ARG}, ["tdb", "datasets_dir"])
     def fit_report_tool(tdb, datasets_dir, elements=None, phase_models=None, output_prefix=None, data_weights=None,
-                        diagram=True, pptx=False):
+                        diagram=True, pptx=False, tags=None, espei_input=None):
         t = tb._find_tdb(tdb)
         pre = tb.outp(output_prefix, f"fit_{Path(t).stem}/fit_{Path(t).stem}")
-        r = fit_report(t, tb.p(datasets_dir), pre, elements=elements, phase_models=_pm(phase_models),
+        dsd, tag_notes = tb.espei_datasets(datasets_dir, tags, espei_input)
+        r = fit_report(t, dsd, pre, elements=elements, phase_models=_pm(phase_models),
                        data_weights=data_weights, diagram=diagram, pptx=pptx, progress=tb.ui.progress)
         files = "\n".join(f"{k}: {tb.rel(v)}" for k, v in r["files"].items())
         imgs = "\n".join(tb.rel(i) for i in r["images"])
         extra = ("\nwarnings: " + "; ".join(r["warnings"])) if r.get("warnings") else ""
-        return f"{r['text']}\n\n{files}\nimages:\n{imgs}{extra}", r["images"][:4]
+        return "".join(n + "\n" for n in tag_notes) + f"{r['text']}\n\n{files}\nimages:\n{imgs}{extra}", r["images"][:4]

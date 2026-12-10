@@ -319,3 +319,74 @@ def test_guide_text_adapts_the_agent_prompt():
     assert "no run_python" in full and "your own tools" in full and "show_code" in full
     assert "Do not pretend a partial result is complete" in full
     assert "[tool_help]" in guide_text("/data", "calphad_outputs", compact=True)
+
+
+def test_paths_stay_inside_the_allowed_folders(client, tmp_path):
+    """The server runs outside the client's sandbox, so its file tools must not become a way around it: path
+    arguments, resolved files and symlinks are limited to the workdir + outputs (+ --allow-path)."""
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    shutil.copy(TDB, outside / "secret.tdb")
+    c = client()
+    (c.work / "link.tdb").symlink_to(outside / "secret.tdb")
+    for tool, args in [("tdb_info", {"tdb": str(outside / "secret.tdb")}),
+                       ("tdb_info", {"tdb": "../outside/secret.tdb"}),
+                       ("tdb_info", {"tdb": "link.tdb"}),                       # symlink out of the workdir
+                       ("read_document", {"path": "/etc/hosts"}),
+                       ("list_files", {"pattern": "/etc/*"}),
+                       ("list_files", {"pattern": "../outside/*"}),
+                       ("write_database", {"tdb": TDB.name, "output_tdb": "../outside/written.tdb"}),
+                       ("write_database", {"tdb": TDB.name, "output_tdb": str(outside / "abs.tdb")})]:
+        r = c.call(tool, args)
+        assert r["isError"] and "outside the allowed folders" in _text(r), (tool, args, _text(r))
+        assert "--allow-path" in _text(r)
+    assert sorted(p.name for p in outside.iterdir()) == ["secret.tdb"]          # nothing written there
+    assert "Folder limit" in c.init["result"]["instructions"]
+    ok = c.call("write_database", {"tdb": TDB.name, "output_tdb": "copy.tdb"})   # inside: fine
+    assert not ok["isError"], _text(ok)
+    assert not c.call("tdb_info", {"tdb": "calphad_outputs/copy.tdb"})["isError"]
+    from calphad_tools.agent.tools import ToolBox, UI
+    tb = ToolBox(str(c.work), "calphad_outputs", UI(), "off")
+    tb.allowed_roots = [c.work.resolve()]
+    # values that merely contain '/' (units, ratios, expressions) are not paths outside
+    assert tb.outside_paths({"q": ["HM[kJ/mol]", "x/1000", "a/b/../c"], "n": 3}) == []
+    assert tb.outside_paths({"nested": {"p": ["../x", "/etc/hosts", "~/y"]}}) == ["../x", "/etc/hosts", "~/y"]
+    c2 = client("--allow-path", str(outside))
+    assert not c2.call("tdb_info", {"tdb": str(outside / "secret.tdb")})["isError"]
+    assert not c2.call("tdb_info", {"tdb": "link.tdb"})["isError"]
+    c3 = client("--allow-any-path")
+    assert not c3.call("tdb_info", {"tdb": "../outside/secret.tdb"})["isError"]
+    assert "Folder limit" not in c3.init["result"]["instructions"]
+
+
+def test_error_replies_are_short_and_chat_agent_tools_are_gone(client):
+    c = client()
+    r = c.call("convert_composition", {"composition": {"XX": 10}})
+    assert r["isError"] and "Traceback" not in _text(r) and 'File "' not in _text(r)
+    caps = _text(c.call("list_calphad_capabilities"))
+    for name in ("ask_user", "tool_help", "run_python", "report_problem", "package_feedback"):
+        assert name not in caps
+    tools = {t["name"]: t for t in c.request("tools/list")["result"]["tools"]}
+    assert "ask_user" not in json.dumps(tools) and "run_python" not in json.dumps(tools)
+
+
+def test_show_code_returns_the_path_not_the_script(client):
+    c = client()
+    m = c.call("map_phase_diagram", {"tdb": TDB.name, "elements": ["CR", "NI"], "tmin": 1200, "tmax": 2000},
+               timeout=300)
+    assert not m["isError"], _text(m)
+    r = c.call("show_code", {"target": "@last"})
+    t = _text(r)
+    assert not r["isError"] and "```python" not in t and "_standalone.py" in t and len(t) < 4000
+    full = c.call("show_code", {"target": "@last", "inline": True})
+    assert "```python" in _text(full)
+
+
+def test_viewer_tools_attach_only_their_first_image():
+    from calphad_tools.mcp_server import MCPServer
+    s = MCPServer.__new__(MCPServer)
+    s.attach_images = "viewers"
+    assert s._attached("digitize_points", ["a.png", "b.png"]) == ["a.png"]
+    assert s._attached("map_phase_diagram", ["a.png"]) == []
+    s.attach_images = "all"
+    assert s._attached("map_phase_diagram", ["a.png", "b.png"]) == ["a.png", "b.png"]

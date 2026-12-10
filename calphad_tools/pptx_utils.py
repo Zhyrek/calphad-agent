@@ -579,3 +579,52 @@ def add_diff_slides(prs, title: str, groups: Sequence, *, subtitle: Optional[str
                 _diff_cell(tbl.cell(i, 0), text, font_size, MUTED if not background_is_dark(s) else normal,
                            mono=False, italic=True)
     return len(pages)
+
+
+def preview_sheet(path: str, out_png: str, first: int = 1, max_slides: int = 12, thumb_w: int = 400) -> str:
+    """An approximate picture of the slides (pictures at their positions, text boxes as text, tables as grey
+    boxes), 3 per row with slide numbers: lets an agent check a deck's layout without PowerPoint/LibreOffice."""
+    import io
+
+    from PIL import Image, ImageDraw
+    prs = Presentation(path)
+    sw, sh = int(prs.slide_width), int(prs.slide_height)
+    th = round(thumb_w * sh / sw)
+    slides = list(prs.slides)
+    sel = list(enumerate(slides, 1))[max(0, first - 1):max(0, first - 1) + max_slides]
+    if not sel:
+        raise ValueError(f"{Path(path).name} has {len(slides)} slide(s); first={first} is past the end")
+    cols = min(3, len(sel))
+    rows = (len(sel) + cols - 1) // cols
+    pad, cap = 10, 16
+    sheet = Image.new("RGB", (cols * thumb_w + (cols + 1) * pad, rows * (th + cap) + (rows + 1) * pad), "#d0d0d0")
+    draw = ImageDraw.Draw(sheet)
+    k = thumb_w / sw
+    for n, (num, slide) in enumerate(sel):
+        x0 = pad + (n % cols) * (thumb_w + pad)
+        y0 = pad + (n // cols) * (th + cap + pad)
+        draw.text((x0, y0), f"slide {num}/{len(slides)}", fill="black")
+        y0 += cap
+        bg = "#1e1e1e" if background_is_dark(slide) else "white"
+        sheet.paste(Image.new("RGB", (thumb_w, th), bg), (x0, y0))
+        fg = "white" if bg != "white" else "black"
+        for shp in slide.shapes:
+            if shp.left is None or shp.width is None:
+                continue
+            bx, by = x0 + round(int(shp.left) * k), y0 + round(int(shp.top) * k)
+            bw, bh = max(1, round(int(shp.width) * k)), max(1, round(int(shp.height) * k))
+            if shp.shape_type == 13:                       # picture
+                try:
+                    im = Image.open(io.BytesIO(shp.image.blob)).convert("RGB").resize((bw, bh))
+                    sheet.paste(im, (bx, by))
+                except Exception:  # noqa: BLE001 - unreadable image: draw its box
+                    draw.rectangle([bx, by, bx + bw, by + bh], outline="red")
+            elif getattr(shp, "has_table", False) and shp.has_table:
+                draw.rectangle([bx, by, bx + bw, by + bh], fill="#e8e8e8", outline="#888888")
+                draw.text((bx + 3, by + 2), f"table {len(shp.table.rows)}x{len(shp.table.columns)}", fill="black")
+            elif getattr(shp, "has_text_frame", False) and shp.has_text_frame and shp.text_frame.text.strip():
+                txt = shp.text_frame.text.strip().splitlines()[0][:max(8, bw // 6)]
+                draw.text((bx + 2, by + 1), txt, fill=fg)
+    Path(out_png).parent.mkdir(parents=True, exist_ok=True)
+    sheet.save(out_png)
+    return out_png

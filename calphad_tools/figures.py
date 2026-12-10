@@ -218,6 +218,13 @@ def describe(fig) -> Dict:
                              "n": len(c.get_offsets()) if hasattr(c, "get_offsets") else None}
                             for c in ax.collections][:30]
         d["n_texts"] = len(ax.texts)
+        try:                       # phase/invariant labels: the ids that relabel / move_label / delete_label take
+            from .label_place import find_labels
+            labs = [f"{t.get_gid()}: {t.get_text()}" for t in find_labels(ax)]
+            if labs:
+                d["labels"] = labs[:60] + ([f"... {len(labs) - 60} more"] if len(labs) > 60 else [])
+        except Exception:  # noqa: BLE001 - description only
+            pass
         dg = getattr(ax, "_calphad_diagram", None) or {}
         if dg.get("recipe") or dg.get("orientation"):
             try:

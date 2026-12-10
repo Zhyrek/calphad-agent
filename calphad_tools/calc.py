@@ -4,11 +4,12 @@ All temperatures accept ``unit='K'`` or ``unit='C'``; results report both.
 """
 from __future__ import annotations
 
+import math
 import re
 import time
 import warnings
 from pathlib import Path
-from typing import Dict, List, Optional, Sequence, Union
+from typing import Dict, List, Optional, Sequence, Tuple, Union
 
 import matplotlib
 
@@ -61,41 +62,188 @@ def tdb_info(tdb: str) -> Dict:
             "parse_warnings": raw.warnings[:20]}
 
 
-def _conds(elements: Sequence[str], conditions: Dict) -> Dict:
+def _cond_values(key: str, val) -> List[float]:
+    """number -> [number]; list -> those values; {"start","stop","step"} or {"values": [...]} -> values.
+    A 3-number list that is not monotonic (e.g. [300, 3000, 10]) is refused: it is almost always meant as
+    start/stop/step, which this tool spells as an object."""
+    if isinstance(val, dict):
+        if {"start", "stop"} <= set(val):
+            a, b = float(val["start"]), float(val["stop"])
+            st = float(val.get("step") or (b - a) / 10.0 or 1.0)
+            if st == 0 or (b - a) / st < 0:
+                raise ValueError(f"condition {key}: start/stop/step {val} is not a valid range")
+            n = int(math.floor((b - a) / st + 1e-9)) + 1
+            return [a + st * i for i in range(n)]
+        if "values" in val:
+            return [float(x) for x in val["values"]]
+        raise ValueError(f"condition {key}: use a number, a list of values, or {{\"start\", \"stop\", \"step\"}}")
+    if isinstance(val, (list, tuple)):
+        vals = [float(x) for x in val]
+        if len(vals) == 3 and not (vals[0] <= vals[1] <= vals[2] or vals[0] >= vals[1] >= vals[2]):
+            raise ValueError(f"condition {key}: {vals} - lists are explicit values here, not [start, stop, step]. "
+                             f"For a range give {{\"start\": {vals[0]:g}, \"stop\": {vals[1]:g}, \"step\": "
+                             f"{vals[2]:g}}}; for these three values put them in order")
+        return vals
+    return [float(val)]
+
+
+def _conds(elements: Sequence[str], conditions: Dict, db=None) -> Tuple[Dict, List[str]]:
+    """pycalphad conditions from {"T", "P", "N", "X(EL)" / "EL", "W(EL)"}; checks elements, fraction ranges and
+    the composition count.  Scalar mass fractions are converted to mole fractions (pycalphad's W conditions
+    converge poorly).  Returns (conditions, notes)."""
     from pycalphad import variables as v
-    out = {v.P: 101325.0, v.N: 1.0}
+    els = [e.upper() for e in elements]
+    out: Dict = {v.P: 101325.0, v.N: 1.0}
+    xs: Dict[str, List[float]] = {}
+    ws: Dict[str, List[float]] = {}
+    notes: List[str] = []
     for k, val in conditions.items():
-        ku = k.upper().replace(" ", "")
+        ku = str(k).upper().replace(" ", "")
         if isinstance(val, (list, tuple)) and len(val) == 0:
             continue
+        vals = _cond_values(str(k), val)
         if ku in ("T", "T_K"):
-            out[v.T] = val
+            if min(vals) <= 0:
+                raise ValueError(f"T must be > 0 K (got {min(vals):g} K); check temperature_unit")
+            out[v.T] = vals if len(vals) > 1 else vals[0]
         elif ku == "P":
-            out[v.P] = val
+            out[v.P] = vals if len(vals) > 1 else vals[0]
         elif ku == "N":
-            out[v.N] = val
+            out[v.N] = vals if len(vals) > 1 else vals[0]
         else:
-            m = re.fullmatch(r"(?:X\()?([A-Z]{1,2})\)?", ku)
+            m = re.fullmatch(r"(X|W)\(([A-Z]{1,2})\)|([A-Z]{1,2})", ku)
             if not m:
-                raise ValueError(f"unknown condition {k!r}; use T, P, X(EL)")
-            out[v.X(m.group(1))] = val
+                raise ValueError(f"unknown condition {k!r}; use T, P, X(EL) or W(EL) (mass fraction)")
+            el = m.group(2) or m.group(3)
+            if el not in els:
+                raise ValueError(f"condition {k}: {el} is not one of the elements {els}")
+            if min(vals) < 0 or max(vals) > 1:
+                raise ValueError(f"{k} must be a fraction between 0 and 1 (got {min(vals):g}..{max(vals):g}); "
+                                 "convert at.% / wt.% to fractions")
+            (ws if m.group(1) == "W" else xs)[el] = vals
+    if v.T not in out:
+        raise ValueError("a temperature condition T is required")
+    given = set(xs) | set(ws)
+    if len(given) >= len(els):
+        raise ValueError(f"give the fractions of {len(els) - 1} of the {len(els)} elements (one is the balance); "
+                         f"got {sorted(given)}")
+    if len(given) < len(els) - 1:
+        raise ValueError(f"{len(els)} elements need {len(els) - 1} composition conditions (all but the balance); "
+                         f"got {sorted(given) or 'none'}")
+    if ws:
+        if xs and ws:
+            raise ValueError("give all compositions as X(EL) or all as W(EL), not a mix")
+        if any(len(vl) > 1 for vl in ws.values()):
+            raise ValueError("W(EL) conditions must be single values here (use convert_composition for a list, "
+                             "or equilibrium_property_plot for W ranges)")
+        mass = {e: float((db.refstates.get(e, {}) if db is not None else {}).get("mass", 0) or 0) for e in els}
+        if any(m_ <= 0 for m_ in mass.values()):
+            raise ValueError("this database has no atomic masses for W(EL); use X(EL) (convert_composition helps)")
+        w = {e: ws[e][0] for e in ws}
+        bal = [e for e in els if e not in w][0]
+        w[bal] = 1 - sum(w.values())
+        if w[bal] < 0:
+            raise ValueError(f"mass fractions sum to more than 1 ({sum(ws[e][0] for e in ws):g})")
+        tot = sum(w[e] / mass[e] for e in els)
+        for e in ws:
+            xs[e] = [(w[e] / mass[e]) / tot]
+        notes.append("mass fractions converted: " + ", ".join(f"W({e})={w[e]:g} -> X({e})={xs[e][0]:.6g}" for e in ws))
+    if all(len(vl) == 1 for vl in xs.values()) and sum(vl[0] for vl in xs.values()) > 1 + 1e-12:
+        raise ValueError(f"mole fractions sum to more than 1: {({e: vl[0] for e, vl in xs.items()})}")
+    for e, vl in xs.items():
+        out[v.X(e)] = vl if len(vl) > 1 else vl[0]
+    return out, notes
+
+
+def resolve_conditions(els: Sequence[str], conditions: Dict, unit: str, db) -> Tuple[Dict, List[str]]:
+    """_conds after converting a °C temperature (number, list or start/stop/values object) to K."""
+    c = dict(conditions)
+    for key in list(c):
+        if str(key).upper() in ("T", "T_K") and str(unit).upper().startswith("C"):
+            val = c[key]
+            if isinstance(val, dict):
+                c[key] = {k: (to_K(x, "C") if k in ("start", "stop") else
+                              ([to_K(y, "C") for y in x] if k == "values" else x)) for k, x in val.items()}
+            else:
+                c[key] = to_K(val, "C")
+    return _conds([e.upper() for e in els], c, db)
+
+
+def _activity_refs(db, els, T, P) -> Dict[str, np.ndarray]:
+    """Gibbs energy of each pure element in its stable state at the given temperatures (J/mol): the reference of
+    the activities (a = exp((MU - G_ref) / RT))."""
+    from pycalphad import equilibrium, variables as v
+    out = {}
+    for el in els:
+        ph = phases_for(db, [el])
+        with warnings.catch_warnings():
+            warnings.simplefilter("ignore")
+            r = equilibrium(db, [el, "VA"], ph, {v.T: T, v.P: P, v.N: 1})
+        out[el] = np.asarray(r.GM.values).reshape(-1)
+    return out
+
+
+def _disorder_info(db, comps, phases, tol: float = 1e-4):
+    """name -> function(site fractions) -> disordered-part name or None, for ordered phases with a DIS_PART
+    (the same rule as the phase-diagram tools: equal site fractions on the ordering sublattices = disordered)."""
+    from pycalphad import Model
+    out = {}
+    for name in phases:
+        ph = db.phases.get(name)
+        if ph is None or ph.model_hints.get("ordered_phase") != name:
+            continue
+        dis = ph.model_hints.get("disordered_phase")
+        if not dis or dis not in db.phases:
+            continue
+        n_sub = len(db.phases[name].sublattices) - (len(db.phases[dis].sublattices) - 1)
+        if n_sub < 2:
+            continue
+        m = re.fullmatch(r"([A-Z]\d+)_([A-Z]+)", dis)       # A1_FCC -> FCC_A1 if that phase also exists
+        if m and f"{m.group(2)}_{m.group(1)}" in db.phases:
+            dis = f"{m.group(2)}_{m.group(1)}"
+        try:
+            sf = Model(db, comps, name).site_fractions
+        except Exception:  # noqa: BLE001 - keep the raw name
+            continue
+        idx = {(int(y.sublattice_index), str(y.species.name)): j for j, y in enumerate(sf)}
+
+        def check(y, idx=idx, n_sub=n_sub, dis=dis):
+            for sp in {sp for (s_, sp) in idx if s_ < n_sub}:
+                vals = [y[idx[(s_, sp)]] if (s_, sp) in idx else 0.0 for s_ in range(n_sub)]
+                if np.ptp(vals) > tol:
+                    return None
+            return dis
+        out[name] = check
     return out
 
 
 @pcache.cached
 def equilibrium_table(tdb: str, elements: Sequence[str], conditions: Dict, unit: str = "K",
-                      phases: Optional[Sequence[str]] = None, max_points: int = 60) -> Dict:
-    """Equilibrium at given conditions.  conditions: {"T": 1273 or [..], "X(CR)": 0.2, "P": 101325}."""
+                      phases: Optional[Sequence[str]] = None, max_points: int = 60,
+                      activities: bool = False) -> Dict:
+    """Equilibrium at given conditions.  conditions: {"T": 1273 or [..], "X(CR)": 0.2, "P": 101325}.
+    Lists are explicit values; ranges are {"start", "stop", "step"}."""
     from pycalphad import equilibrium, variables as v
     db = get_db(tdb)
     els = [e.upper() for e in elements]
+    missing = [e for e in els if e not in {str(x).upper() for x in db.elements}]
+    if missing:
+        raise ValueError(f"{missing} not in this database; it has {sorted(str(x) for x in db.elements if str(x) not in ('VA', '/-'))}")
     comps = els + ["VA"]
-    ph = list(phases) if phases else phases_for(db, els)
-    c = dict(conditions)
-    for key in list(c):
-        if key.upper() in ("T", "T_K") and unit.upper().startswith("C"):
-            c[key] = to_K(c[key], "C")
-    conds = _conds(els, c)
+    avail = phases_for(db, els)
+    if phases:
+        want = [str(p).upper() for p in phases]
+        bad = [p for p in want if p not in avail]
+        if bad:
+            import difflib
+            hint = "; ".join(f"{b} -> did you mean {', '.join(difflib.get_close_matches(b, avail, n=3))}?"
+                             for b in bad if difflib.get_close_matches(b, avail, n=3))
+            raise ValueError(f"phases {bad} are not available for {els} in this database"
+                             + (f" ({hint})" if hint else "") + f"; available: {avail}")
+        ph = want
+    else:
+        ph = avail
+    conds, notes = resolve_conditions(els, conditions, unit, db)
     n_pts = int(np.prod([len(np.atleast_1d(x)) for x in conds.values()]))
     if n_pts > max_points:
         raise ValueError(f"{n_pts} condition points requested; limit is {max_points}. Use a plot tool for maps.")
@@ -107,8 +255,18 @@ def equilibrium_table(tdb: str, elements: Sequence[str], conditions: Dict, unit:
     np_arr = eq.NP.values
     x_arr = eq.X.values
     gm = eq.GM.values
+    mu = eq.MU.values
     comp_names = [str(x) for x in eq.component.values]
     cond_dims = [d for d in eq.Phase.dims if d != "vertex"]
+    disorder = _disorder_info(db, comps, ph)
+    y_arr = eq.Y.values if disorder else None
+    renamed: Dict[str, str] = {}
+    refs = None
+    if activities:
+        refs = _activity_refs(db, els, np.atleast_1d(conds[v.T]).tolist(), float(np.atleast_1d(conds[v.P])[0]))
+        t_list = [float(t) for t in np.atleast_1d(conds[v.T])]
+    R = 8.314462618
+    failed = 0
     for idx in np.ndindex(*phase_arr.shape[:-1]):
         point = {d: float(eq.coords[d].values[i]) for d, i in zip(cond_dims, idx)}
         if "T" in point:
@@ -118,11 +276,56 @@ def equilibrium_table(tdb: str, elements: Sequence[str], conditions: Dict, unit:
             name = str(phase_arr[idx + (vtx,)])
             if not name:
                 continue
+            if name in disorder:
+                dis = disorder[name](y_arr[idx + (vtx,)])
+                if dis:
+                    renamed[name] = dis
+                    name = dis
             stable.append({"phase": name, "fraction": round(float(np_arr[idx + (vtx,)]), 5),
                            "composition": {cn: round(float(x_arr[idx + (vtx, j)]), 5)
                                            for j, cn in enumerate(comp_names)}})
-        rows.append({"conditions": point, "GM_J_per_mol": round(float(gm[idx]), 2), "stable_phases": stable})
-    return {"tdb": tdb, "components": els, "phases_considered": ph, "points": rows}
+        if not stable:
+            failed += 1
+        row = {"conditions": point, "GM_J_per_mol": round(float(gm[idx]), 2), "stable_phases": stable,
+               "MU_J_per_mol": {cn: round(float(mu[idx + (j,)]), 2) for j, cn in enumerate(comp_names)}}
+        if refs is not None:
+            ti = t_list.index(min(t_list, key=lambda t: abs(t - point.get("T", t_list[0]))))
+            row["activity"] = {cn: float(f"{math.exp((float(mu[idx + (j,)]) - refs[cn][ti]) / (R * point['T'])):.5g}")
+                               for j, cn in enumerate(comp_names) if cn in refs}
+        rows.append(row)
+    out = {"tdb": tdb, "components": els, "phases_considered": ph, "points": rows}
+    if activities:
+        out["activity_reference"] = "pure elements in their stable state at the same T and P"
+    if renamed:
+        notes.append("disordered states of ordered phases reported by their disordered name: "
+                     + ", ".join(f"{a} -> {b}" for a, b in renamed.items()))
+    if failed:
+        notes.append(f"{failed} point(s) did not converge (no stable phases, NaN): check the conditions and the "
+                     "TDB's temperature range")
+    if notes:
+        out["notes"] = notes
+    return out
+
+
+def equilibrium_text(r: Dict, unit: str = "K") -> str:
+    """The equilibrium result as a compact table: one line per stable phase."""
+    els = r["components"]
+    cel = str(unit).upper().startswith("C")
+    lines = [f"tdb: {r['tdb']}; phases considered: {', '.join(r['phases_considered'])}"]
+    lines += [f"note: {n}" for n in r.get("notes", [])]
+    for i, p in enumerate(r["points"], 1):
+        c = p["conditions"]
+        conds = ", ".join((f"T={c['T_C']:g} °C" if cel else f"T={c['T']:g} K") if k == "T" else f"{k}={c[k]:g}"
+                          for k in c if k not in ("T_C", "P", "N"))
+        mu = ", ".join(f"MU({e})={p['MU_J_per_mol'][e]:.1f}" for e in p["MU_J_per_mol"])
+        act = (", " + ", ".join(f"a({e})={a:.4g}" for e, a in p["activity"].items())) if "activity" in p else ""
+        lines.append(f"[{i}] {conds}: GM={p['GM_J_per_mol']:.2f} J/mol; {mu}{act}")
+        if not p["stable_phases"]:
+            lines.append("    (no converged result)")
+        for s in p["stable_phases"]:
+            comp = " ".join(f"{e}={s['composition'].get(e, float('nan')):.5f}" for e in els)
+            lines.append(f"    {s['phase']:<14} f={s['fraction']:.5f}  {comp}")
+    return "\n".join(lines)
 
 
 @pcache.cached

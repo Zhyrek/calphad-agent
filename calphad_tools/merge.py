@@ -916,11 +916,16 @@ def validate(tdb_path: str) -> Dict:
 
 def merge(paths: Sequence[str], output: str, decisions: Optional[Dict[str, str]] = None,
           policy: str = "ask", ask: Optional[Callable[[Conflict, MergePlan], Optional[str]]] = None,
-          rtol: float = 1e-4, max_rounds: int = 50, tentative=True) -> Dict:
+          rtol: float = 1e-4, max_rounds: int = 50, tentative=True, check_keys: Sequence[str] = (),
+          earlier: Sequence[str] = ()) -> Dict:
     """Plan (asking via ``ask`` callback if given), write and validate a merged TDB.  ``tentative``: see
-    plan_merge."""
+    plan_merge.  ``check_keys``: decision keys (the ones given in this call) that must name a conflict or a
+    'system:A-B' group of this merge with one of its option keys - otherwise ValueError before anything is written.
+    ``earlier``: decision keys remembered from earlier calls (reported as such)."""
     decisions = dict(decisions or {})
     plan = plan_merge(paths, decisions, policy, rtol=rtol, tentative=tentative)
+    if check_keys:
+        _check_decision_keys(plan, {k: decisions[k] for k in check_keys if k in decisions})
     rounds = 0
     while plan.pending and ask is not None and rounds < max_rounds:
         rounds += 1
@@ -930,6 +935,12 @@ def merge(paths: Sequence[str], output: str, decisions: Optional[Dict[str, str]]
             break
         decisions[ans[0]] = ans[1]
         plan = plan_merge(paths, decisions, policy, rtol=rtol, tentative=tentative)
+    if earlier:
+        for c in plan.conflicts:
+            if c.decided_by == "user" and c.id in earlier:
+                c.decided_by = "user, earlier call"
+            elif c.decided_by == "group" and c.group in earlier:
+                c.decided_by = "group, earlier call"
     if plan.pending:
         return {"written": False, "pending": [c.to_dict() for c in plan.pending],
                 "report": plan.report(), "decisions": decisions}
@@ -939,6 +950,29 @@ def merge(paths: Sequence[str], output: str, decisions: Optional[Dict[str, str]]
     return {"written": True, "output": output, "report": plan.report(), "validation": val,
             "decisions": decisions, "tentative": [t.text() for t in plan.tentative],
             "tentative_replaced": [r.text() for r in plan.tentative_replaced]}
+
+
+def _check_decision_keys(plan: MergePlan, given: Dict[str, str]) -> None:
+    """Every given decision must answer a conflict (or a 'system:A-B' group) of this merge with a valid option."""
+    import difflib
+    options: Dict[str, List[str]] = {}
+    for c in plan.conflicts:
+        keys = [o.key for o in c.options]
+        options[c.id] = keys
+        if c.group:
+            options[c.group] = sorted(set(options.get(c.group, [])) | set(keys))
+    problems = []
+    for k, val in given.items():
+        if k not in options:
+            close = difflib.get_close_matches(k, list(options), n=3, cutoff=0.5)
+            problems.append(f"{k!r} is not a conflict id or group of this merge"
+                            + (f" (did you mean {', '.join(map(repr, close))}?)" if close else ""))
+        elif val not in options[k]:
+            problems.append(f"{k!r}: {val!r} is not an option; choose one of {options[k]}")
+    if problems:
+        raise ValueError("decisions not applied, nothing written:\n- " + "\n- ".join(problems)
+                         + f"\nconflict ids of this merge: {sorted(k for k in options if not k.startswith('system:'))}"
+                         + f"\ngroups: {sorted(k for k in options if k.startswith('system:'))}")
 
 
 def cli_ask(c: Conflict, plan: MergePlan) -> Optional[Tuple[str, str]]:

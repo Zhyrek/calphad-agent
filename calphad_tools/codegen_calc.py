@@ -323,6 +323,43 @@ _MAP_CLASSIFY = '''
         if how:
             inv["classified_by"] = how
     invariants.sort(key=lambda inv: -inv["T_K"])
+
+
+    def congruent_points(lines, elements, is_liquid, dx=0.01, end=0.02):
+        """Congruent points: a two-phase region whose phase compositions meet at an interior composition at the
+        region's highest (congruent melting / transformation) or lowest temperature."""
+        b = elements[1]
+        best, t_range = {}, {}
+        for ln in lines:
+            if len(ln["phases"]) != 2:
+                continue
+            key = tuple(sorted(ln["phases"]))
+            for p in ln["points"]:
+                ph = dict(p["phases"])
+                xs = [ph[n][b] for n in key if n in ph]
+                if len(xs) != 2:
+                    continue
+                tr = t_range.setdefault(key, [np.inf, -np.inf])
+                tr[0], tr[1] = min(tr[0], p["T"]), max(tr[1], p["T"])
+                gap, xm = abs(xs[0] - xs[1]), 0.5 * (xs[0] + xs[1])
+                if gap < dx and end < xm < 1 - end and (key not in best or gap < best[key]["gap"]):
+                    best[key] = {"gap": gap, "T": p["T"], "x": xm}
+        out = []
+        for key, c in best.items():
+            lo, hi = t_range[key]
+            if abs(c["T"] - hi) <= max(1.0, 0.002 * hi):
+                kind = "maximum"
+            elif abs(c["T"] - lo) <= max(1.0, 0.002 * lo):
+                kind = "minimum"
+            else:
+                continue
+            liq = [n for n in key if is_liquid(n)]
+            solid = [n for n in key if not is_liquid(n)]
+            what = ("congruent melting of " + solid[0]) if (liq and solid and kind == "maximum") else \\
+                f"congruent {kind} {key[0]} / {key[1]}"
+            out.append({"type": what, "phases": list(key), "T_K": round(c["T"], 2), "T_C": round(c["T"] - KELVIN, 2),
+                        f"X({b})": round(c["x"], 5)})
+        return sorted(out, key=lambda r: -r["T_K"])
     '''
 
 _MAP_WRITE = '''
@@ -713,7 +750,7 @@ def _summary_code(ctx: Ctx, a: Dict, kind: str, els, png: str, system: str, cu: 
             "mapping": <<mapping>>,
             "mapping_check": <<check>>,
             "regions": region_summary(lines),
-            "invariants": <<invs>>,
+            "invariants": <<invs>>,<<cong>>
             "files": <<files>>,
             "renamed_when_disordered": <<renamed>>, "style": <<style>>,
             "hash_seed": "0" if sys.flags.hash_randomization == 0 else (os.environ.get("PYTHONHASHSEED")
@@ -722,6 +759,8 @@ def _summary_code(ctx: Ctx, a: Dict, kind: str, els, png: str, system: str, cu: 
         }
         ''', kind=repr(kind), system=repr(system), tdb=ctx.tdb(a["tdb"]), found=phases_found, cu=repr(cu),
                    mapping=mapping, check=check_json, invs=invs, files=files_code,
+                   cong=('\n    "congruent_points": congruent_points(lines, elements, is_liquid),'
+                         if kind == "binary" else ""),
                    renamed="dict(RENAMED)" if renames else "{}", style=repr("shaded" if shaded else "color"),
                    orient=Ctx.py(orient), preg=("\n    \"phase_regions\": " + ('iso["summary"],' if regions else "[],"))
                    if kind == "isopleth" else ""))
@@ -3008,7 +3047,7 @@ def _gen_plot_diagram_with_data(args, ctx: Ctx) -> str:
     celsius = _is_celsius(a["temperature_unit"])
     off = KELVIN if celsius else 0.0
     lo, hi = float(a["tmin"]) + off, float(a["tmax"]) + off
-    datasets, _ = _load_datasets(ctx.tb.p(a["datasets_dir"]))
+    datasets = _load_datasets(ctx.tb.p(a["datasets_dir"]))[0]
     data_phases = {p for d in datasets.all() for p in d.get("phases", [])}
     if a.get("phases"):
         ph = [p.upper() for p in a["phases"]]
@@ -3226,7 +3265,7 @@ def _gen_ternary_with_data(a, els, ctx: Ctx) -> str:
         ctx.fallback("ternary without temperature")
     T_K = float(a["temperature"]) + off
     tol = float(a.get("T_tolerance") or 10.0)
-    datasets, _ = _load_datasets(ctx.tb.p(a["datasets_dir"]))
+    datasets = _load_datasets(ctx.tb.p(a["datasets_dir"]))[0]
     data_phases = {p for eq in zpf_equilibria(datasets, els, T_K, tol) for p, _ in eq["phases"]}
     if a.get("phases"):
         ph = [p.upper() for p in a["phases"]]
@@ -3513,7 +3552,7 @@ def _mcmc_inputs(ctx: Ctx, a: Dict):
                                      ctx.tb._find_tdb(a["tdb"]) if a.get("tdb") else None)
     ch = ep.load_chains(t, lpp)
     db = ep._load_db(d)
-    syms = ep.fitted_symbols(db, ch["trace"].shape[2], a.get("symbols"))
+    syms = ep.fitted_symbols(db, ch["trace"].shape[2], a.get("symbols"), t)
     burn, binfo = ep._burn(a.get("burn_in", "auto"), ch["lnprob"])
     if ch["truncation"] != "espei.analysis.truncate_arrays":
         ctx.fallback(f"the trace was truncated with the toolkit's fallback rule ({ch['truncation']})")

@@ -38,7 +38,7 @@ def _run(code, cwd):
 def test_equilibrium_code_reproduces_tool(tb, tmp_path):
     t, _, err = tb.call("calculate_equilibrium", {"tdb": "CrNi-06Hal.tdb", "elements": ["CR", "NI"],
                                                   "conditions": {"T": [1000, 1400], "X(NI)": 0.4},
-                                                  "temperature_unit": "C"})
+                                                  "temperature_unit": "C", "format": "json"})
     assert not err
     tool = json.loads(t)
     text, _, err = tb.call("show_code", {"target": "1"})

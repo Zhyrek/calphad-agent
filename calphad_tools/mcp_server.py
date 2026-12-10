@@ -39,7 +39,7 @@ from .agent.tools import UI
 PROTOCOL_VERSIONS = ("2025-11-25", "2025-06-18", "2025-03-26", "2024-11-05")
 # the client's agent asks its user itself; no arbitrary code in the server (python_tool is forced off as well);
 # tool_help is only useful with compact descriptions
-HIDDEN_TOOLS = {"ask_user", "run_python"}
+HIDDEN_TOOLS = {"ask_user", "run_python", "report_problem", "package_feedback"}
 GUIDE_TOOL = "calphad_guide"
 # progress notification while a long tool runs (when the client sent a token); some clients reset their timeout on it
 HEARTBEAT_S = float(os.environ.get("CALPHAD_MCP_HEARTBEAT_S", "15") or 15)
@@ -73,7 +73,8 @@ PYTHON_NOTE = ("- This server has no run_python: use the dedicated tools for eve
                "gives standalone pycalphad code for any output of these tools as a starting point.")
 
 
-def guide_text(workdir: str, outdir: str, compact: bool, files: Optional[str] = None) -> str:
+def guide_text(workdir: str, outdir: str, compact: bool, files: Optional[str] = None,
+               roots: Optional[List[str]] = None) -> str:
     """The built-in agent's system prompt, adapted for a client agent that calls these tools over MCP: no
     ask_user (the client asks its own user), no run_python, no problem-report tools, no claim about internet."""
     from .agent.session import SYSTEM_PROMPT
@@ -85,6 +86,10 @@ def guide_text(workdir: str, outdir: str, compact: bool, files: Optional[str] = 
              "permissions, and write files into the output directory. Relative paths in tool arguments resolve "
              "against the working directory; result files are reported relative to it, and images also with "
              "their absolute paths (open them with your own file/image viewer if you need to look).\n\n")
+    if roots is not None:
+        intro += ("Folder limit: the tools only read and write inside " + ", ".join(roots) + ". A file elsewhere "
+                  "must be copied into the working directory first (or the user restarts the server with "
+                  "--allow-path DIR).\n\n")
     text = intro + sep + rest if sep else text
     for old, new in (("(ask_user if available, otherwise ask in your reply and stop)", "(ask your user)"),
                      ("and ask (ask_user) instead", "and ask the user instead"),
@@ -183,8 +188,11 @@ class MCPUI(UI):
 
 # ---------------------------------------------------------------------------------------------- server
 class MCPServer:
-    def __init__(self, cfg, wire: Wire, tool_descriptions: str = "full", attach_images: str = "viewers"):
+    def __init__(self, cfg, wire: Wire, tool_descriptions: str = "full", attach_images: str = "viewers",
+                 allow_paths: Optional[List[str]] = ()):
         self.cfg = cfg
+        # extra folders the tools may read/write besides the workdir and outputs; None = no limit (--allow-any-path)
+        self.allow_paths = None if allow_paths is None else [str(p) for p in allow_paths]
         self.wire = wire
         self.tool_descriptions = "compact" if str(tool_descriptions).lower() == "compact" else "full"
         self.attach_images = str(attach_images or "viewers").lower()
@@ -219,9 +227,19 @@ class MCPServer:
                 configure_structure_id(self.cfg)
             except Exception as e:  # noqa: BLE001 - labels fall back to defaults
                 _log(f"structure_id configuration skipped: {e}")
-            tb.tools.pop("run_python", None)          # forced off above; never served, whatever happens
+            # chat-agent-only tools are dropped, not just hidden: other tools' texts (capability list, error
+            # hints) are built from tb.tools and must not point at them
+            for n in HIDDEN_TOOLS | ({"tool_help"} if self.tool_descriptions == "full" else set()):
+                tb.tools.pop(n, None)                 # run_python is forced off above anyway
+            tb.tracebacks = False                     # error replies: the message; the traceback goes to stderr
+            tb.show_code_inline = False               # show_code: the saved file's path, not 1000s of lines
+            if self.allow_paths is not None:
+                tb.allowed_roots = allowed_roots(tb, self.allow_paths)
+                tb.path_hint = (" (This MCP server reads and writes only inside these folders; the user can allow "
+                                "more with --allow-path DIR.)")
             self._tb = tb
-            _log(f"{len(self.visible_tools())} tools ready; workdir {tb.workdir}, outputs {tb.out}")
+            _log(f"{len(self.visible_tools())} tools ready; workdir {tb.workdir}, outputs {tb.out}; paths limited to "
+                 + (", ".join(map(str, tb.allowed_roots)) if tb.allowed_roots is not None else "nothing (any path)"))
         except Exception:  # noqa: BLE001 - reported on every call instead of killing the server
             self._tb_error = traceback.format_exc(limit=6)
             _log("toolbox failed to load:\n" + self._tb_error)
@@ -248,7 +266,8 @@ class MCPServer:
         if with_files:
             from .agent.session import _list_data_files
             files = _list_data_files(tb.workdir)
-        return guide_text(str(tb.workdir), tb.rel(str(tb.out)), self.tool_descriptions == "compact", files)
+        roots = None if tb.allowed_roots is None else [str(r) for r in allowed_roots(tb, self.allow_paths, False)]
+        return guide_text(str(tb.workdir), tb.rel(str(tb.out)), self.tool_descriptions == "compact", files, roots)
 
     def tool_list(self) -> List[Dict[str, Any]]:
         tb = self.toolbox()
@@ -266,7 +285,7 @@ class MCPServer:
             if sp.name in keep:
                 schema = dict(sp.parameters or {})
                 schema.setdefault("type", "object")
-                out.append({"name": sp.name, "description": sp.description, "inputSchema": schema})
+                out.append({"name": sp.name, "description": mcp_text(sp.description), "inputSchema": schema})
         return out
 
     # ------------------------------------------------------------------ tool calls
@@ -283,24 +302,34 @@ class MCPServer:
         if not isinstance(args, dict):
             return _error_result("arguments must be a JSON object")
         tb.interactive = self.ui.can_elicit()        # merge questions etc. only when a dialog can be shown
+        tb.last_traceback = ""
         text, images, err = tb.call(name, args)
+        if err and tb.last_traceback:
+            _log(f"{name} failed:\n{tb.last_traceback.rstrip()}")
+        text = mcp_text(text)
         images = [str(Path(i).resolve()) for i in images if i and Path(i).is_file()]
+        attach = self._attached(name, images)
         if images:
             text = text.rstrip("\n") + "\n\nImages (absolute paths):\n" + "\n".join(f"- {i}" for i in images)
+            if 0 < len(attach) < len(images):
+                text += "\n(only the first is attached; view_image another one if you need to see it)"
         content: List[Dict[str, Any]] = [{"type": "text", "text": text}]
-        for img in images if self._attach(name) else []:
+        for img in attach:
             block = _image_block(img, getattr(self.cfg.llm, "image_max_px", 1600))
             if block:
                 content.append(block)
         return {"content": content, "isError": bool(err)}
 
-    def _attach(self, tool: str) -> bool:
+    def _attached(self, tool: str, images: List[str]) -> List[str]:
+        """Images sent as image content. viewers: the first image of a tool whose images the agent is meant to
+        look at (a digitizer check sheet, not also its provenance figure: each image costs ~1-2k tokens); all:
+        every image; none: no image. The paths of all images are in the text either way."""
         if self.attach_images == "all":
-            return True
+            return images
         if self.attach_images == "none":
-            return False
+            return []
         from .agent.llm import VIEWER_TOOLS
-        return tool in VIEWER_TOOLS
+        return images[:1] if tool in VIEWER_TOOLS else []
 
     def _worker(self):
         while True:
@@ -468,6 +497,38 @@ def _image_block(path: str, max_px: int) -> Optional[Dict[str, Any]]:
         return None
 
 
+# chat-agent wording in tool descriptions and results -> what is true over MCP (the client's agent asks its user
+# itself; there is no run_python here)
+_MCP_WORDING = [(re.compile(r"\bask_user\b"), "ask the user"),
+                (re.compile(r"\brun_python steps\b"), "Python steps recorded by the chat agent")]
+
+
+def mcp_text(text: str) -> str:
+    for rx, new in _MCP_WORDING:
+        text = rx.sub(new, text)
+    return text
+
+
+def allowed_roots(tb, extra: List[str], cache: bool = True) -> List[Path]:
+    """Folders the tools may touch: the workdir, the output folder, the server's own reference-data cache (SGTE
+    unaries, read by the compatibility tools) and the folders given with --allow-path.  Symlinks are resolved,
+    so a link inside the workdir cannot point the server at a file outside these folders."""
+    roots = [tb.workdir, tb.out]
+    try:
+        from .compatibility import default_cache_dir
+        if cache:
+            roots.append(default_cache_dir())
+    except Exception:  # noqa: BLE001
+        pass
+    roots += [Path(os.path.expanduser(p)) if os.path.isabs(os.path.expanduser(p)) else tb.workdir / p for p in extra]
+    out: List[Path] = []
+    for r in roots:
+        rp = Path(os.path.realpath(r))
+        if rp not in out:
+            out.append(rp)
+    return out
+
+
 # ---------------------------------------------------------------------------------------------- entry point
 def build_config(args):
     """Settings from the config file, except where files go: the config's workdir / output_dir are written for
@@ -500,6 +561,12 @@ def main(argv: Optional[List[str]] = None) -> int:
     ap.add_argument("--attach-images", choices=["viewers", "all", "none"],
                     help="images sent back as image content: viewers = view_image / digitizer previews (default, "
                          "from [llm] attach_images), all = every plot too, none = paths only")
+    ap.add_argument("--allow-path", action="append", default=[], metavar="DIR",
+                    help="also let the tools read and write DIR (repeatable; env CALPHAD_MCP_ALLOW_PATHS, separated "
+                         "by the path separator). By default only the workdir and the output folder are reachable: "
+                         "the server runs outside the client's sandbox")
+    ap.add_argument("--allow-any-path", action="store_true",
+                    help="no folder limit at all (the tools can read and write anywhere this user can)")
     ap.add_argument("--version", action="version", version=f"calphad-mcp {_version()}")
     args = ap.parse_args(argv)
 
@@ -516,8 +583,10 @@ def main(argv: Optional[List[str]] = None) -> int:
     except Exception as e:  # noqa: BLE001
         _log(f"configuration error: {e}")
         return 2
+    extra = list(args.allow_path) + [p for p in os.environ.get("CALPHAD_MCP_ALLOW_PATHS", "").split(os.pathsep) if p]
     server = MCPServer(cfg, wire, tool_descriptions=args.tool_descriptions,
-                       attach_images=args.attach_images or getattr(cfg.llm, "attach_images", "viewers"))
+                       attach_images=args.attach_images or getattr(cfg.llm, "attach_images", "viewers"),
+                       allow_paths=None if args.allow_any_path else extra)
     try:
         server.serve()
     except KeyboardInterrupt:

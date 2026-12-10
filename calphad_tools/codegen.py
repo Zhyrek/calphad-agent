@@ -551,40 +551,65 @@ def _gen_convert_composition(args, ctx: Ctx) -> str:
 def _gen_calculate_equilibrium(args, ctx: Ctx) -> str:
     ctx.need("import numpy as np", "from pycalphad import Database, equilibrium, variables as v",
              "from pycalphad.core.utils import filter_phases, unpack_species")
+    from pycalphad import variables as pv
+    from .calc import get_db, resolve_conditions
     els = [e.upper() for e in args["elements"]]
-    unit = args.get("temperature_unit", "K")
+    # the same conversion as the tool (°C -> K, ranges -> values, mass -> mole fractions), written out
+    resolved, notes = resolve_conditions(els, args["conditions"], args.get("temperature_unit", "K"),
+                                         get_db(ctx.tb._find_tdb(args["tdb"])))
     conds = []
-    for k, val in args["conditions"].items():
-        ku = k.upper().replace(" ", "")
-        if ku in ("T", "T_K"):
-            expr = Ctx.py(val)
-            if unit.upper().startswith("C"):
-                expr = (f"np.asarray({expr}) + 273.15" if isinstance(val, (list, tuple)) else f"{val} + 273.15")
-            conds.append(f"v.T: {expr}")
-        elif ku == "P":
-            conds.append(f"v.P: {Ctx.py(val)}")
-        else:
-            el = re.sub(r"^X\(|\)$", "", ku)
-            conds.append(f"v.X({el!r}): {Ctx.py(val)}")
-    if not any(c.startswith("v.P") for c in conds):
-        conds.append("v.P: 101325")
-    conds.append("v.N: 1")
+    for key, val in resolved.items():
+        val = [round(float(x), 10) for x in val] if isinstance(val, (list, tuple)) else round(float(val), 10)
+        name = ("v.T" if key == pv.T else "v.P" if key == pv.P else "v.N" if key == pv.N
+                else f"v.X({key.species.name!r})")
+        conds.append(f"{name}: {Ctx.py(val)}")
     phases = (Ctx.py([p.upper() for p in args["phases"]]) if args.get("phases")
               else f"sorted(filter_phases(db, unpack_species(db, comps)))")
+    note = "".join(f"# {n}\n" for n in notes)
+    ctx.need("import re", "from pycalphad import Model")
     return (f"db = Database(str({ctx.tdb(args['tdb'])}))\n"
             f"comps = {Ctx.py(els + ['VA'])}\n"
             f"phases = {phases}\n"
-            f"conds = {{{', '.join(conds)}}}\n"
+            f"{note}conds = {{{', '.join(conds)}}}\n"
             "eq = equilibrium(db, comps, phases, conds)\n\n"
-            "# stable phases, their fractions and compositions at every condition point\n"
-            "phase, npf, x = eq.Phase.values, eq.NP.values, eq.X.values\n"
+            + DISORDERED_NAME_CODE +
+            "# stable phases, their fractions and compositions, and the chemical potentials at every point\n"
+            "phase, npf, x, y = eq.Phase.values, eq.NP.values, eq.X.values, eq.Y.values\n"
             "for idx in np.ndindex(*phase.shape[:-1]):\n"
             "    point = {d: float(eq.coords[d].values[i]) for d, i in zip(eq.Phase.dims[:-1], idx)}\n"
-            "    print(point, 'GM =', round(float(eq.GM.values[idx]), 2))\n"
+            "    mu = {str(c): round(float(eq.MU.values[idx + (j,)]), 2) for j, c in enumerate(eq.component.values)}\n"
+            "    print(point, 'GM =', round(float(eq.GM.values[idx]), 2), 'MU =', mu)\n"
             "    for vtx in range(phase.shape[-1]):\n"
             "        if phase[idx + (vtx,)]:\n"
+            "            name = shown_name(str(phase[idx + (vtx,)]), y[idx + (vtx,)])\n"
             "            comp = {str(c): round(float(x[idx + (vtx, j)]), 5) for j, c in enumerate(eq.component.values)}\n"
-            "            print('   ', str(phase[idx + (vtx,)]), round(float(npf[idx + (vtx,)]), 5), comp)\n")
+            "            print('   ', name, round(float(npf[idx + (vtx,)]), 5), comp)\n")
+
+
+DISORDERED_NAME_CODE = '''
+def shown_name(name, y, tol=1e-4):
+    """An ordered phase (with a disordered part) whose ordering sublattices have equal site fractions is
+    disordered: report it by the disordered name (e.g. L12_FCC -> FCC_A1), as calculate_equilibrium does."""
+    ph = db.phases[name]
+    dis = ph.model_hints.get("disordered_phase")
+    if ph.model_hints.get("ordered_phase") != name or not dis or dis not in db.phases:
+        return name
+    n_sub = len(ph.sublattices) - (len(db.phases[dis].sublattices) - 1)
+    if n_sub < 2:
+        return name
+    m = re.fullmatch(r"([A-Z]\\d+)_([A-Z]+)", dis)        # A1_FCC -> FCC_A1 if that phase exists too
+    if m and f"{m.group(2)}_{m.group(1)}" in db.phases:
+        dis = f"{m.group(2)}_{m.group(1)}"
+    idx = {(int(s.sublattice_index), str(s.species.name)): j
+           for j, s in enumerate(Model(db, comps, name).site_fractions)}
+    for sp in {sp for (s, sp) in idx if s < n_sub}:
+        vals = [y[idx[(s, sp)]] if (s, sp) in idx else 0.0 for s in range(n_sub)]
+        if max(vals) - min(vals) > tol:
+            return name
+    return dis
+
+
+'''
 
 
 # ---------------------------------------------------------------------------------------------------------
@@ -619,8 +644,13 @@ def register(tb) -> None:
             {"target": {"type": "string"},
              "format": {"type": "string", "enum": ["notebook", "script", "cell"],
                         "description": "notebook (default: .ipynb + .py) | script / cell (.py only)"},
-             "include_parents": {"type": "boolean"}, "output": {"type": "string"}}, ["target"])
-    def show_code(target, format: str = "notebook", include_parents: bool = True, output: Optional[str] = None):
+             "include_parents": {"type": "boolean"}, "output": {"type": "string"},
+             "inline": {"type": "boolean", "description": "also return the script text in the reply (often "
+                                                          "thousands of lines). Default: yes in the chat agent; no "
+                                                          "in the MCP server, which gives the saved file's path"}},
+            ["target"])
+    def show_code(target, format: str = "notebook", include_parents: bool = True, output: Optional[str] = None,
+                  inline: Optional[bool] = None):
         cells, ctx = build_cells(tb, target, include_parents=include_parents)
         script = to_script(tb, cells, ctx)
         stem = Path(str(target)).stem if not str(target).lstrip("#").isdigit() else f"call{str(target).lstrip('#')}"
@@ -637,4 +667,10 @@ def register(tb) -> None:
         head = (f"{len(cells)} step(s); {len(cells) - n_fb} standalone"
                 + (f", {n_fb} via calphad_tools" if n_fb else "") + "; saved " + ", ".join(tb.rel(f) for f in files))
         notes = ("\nnotes: " + "; ".join(ctx.notes)) if ctx.notes else ""
+        if inline is None:
+            inline = getattr(tb, "show_code_inline", True)
+        if not inline:
+            steps = "\n".join(f"- {getattr(c, 'title', '') or getattr(c, 'tool', '')}" for c in cells)
+            return (f"{head}{notes}\nscript: {script.count(chr(10))} lines, absolute path {Path(py_path).resolve()} "
+                    f"(read it with your file tools; inline=true returns it here)\nsteps:\n{steps}"), []
         return f"{head}{notes}\n\n```python\n{script}```", []

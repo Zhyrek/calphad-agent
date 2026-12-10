@@ -644,6 +644,26 @@ def images_pdf(paths: Sequence[str], out: str, page_size: str = "fit", titles=No
 # ---------------------------------------------------------------------------
 # tools
 # ---------------------------------------------------------------------------
+def _contact_sheet(frames, captions, width: int = 520):
+    """Frames side by side (2 per row), each scaled to ``width`` px, with a caption: the animate preview."""
+    from PIL import Image, ImageDraw
+    thumbs = []
+    for f in frames:
+        im = f.convert("RGB")
+        h = max(1, round(im.size[1] * width / im.size[0]))
+        thumbs.append(im.resize((width, h)))
+    cols = min(2, len(thumbs))
+    rows = (len(thumbs) + cols - 1) // cols
+    th = max(t.size[1] for t in thumbs) + 18
+    sheet = Image.new("RGB", (cols * width + (cols - 1) * 8, rows * th + (rows - 1) * 8), "white")
+    draw = ImageDraw.Draw(sheet)
+    for k, (t, cap) in enumerate(zip(thumbs, captions)):
+        x, y = (k % cols) * (width + 8), (k // cols) * (th + 8)
+        draw.text((x + 4, y + 2), cap, fill="black")
+        sheet.paste(t, (x, y + 18))
+    return sheet
+
+
 def register(tb) -> None:
     S = {"type": "string"}
     N = {"type": "number"}
@@ -842,8 +862,10 @@ def register(tb) -> None:
             codec = write_mp4(fr, out, 1000.0 / dur)
             how = f"MP4 ({codec}), {1000.0 / dur:g} fps"
         preview = str(Path(out).with_name(Path(out).stem + "_preview.png"))
-        fr[0].save(preview)
-        lines = [f"saved {tb.rel(out)}: {n} frame(s), {fr[0].size[0]}x{fr[0].size[1]} px, {how}"]
+        picks = sorted({round(i * (len(fr) - 1) / 3) for i in range(4)}) if len(fr) > 1 else [0]
+        _contact_sheet([fr[i] for i in picks], [f"frame {i + 1}/{len(fr)}" for i in picks]).save(preview)
+        lines = [f"saved {tb.rel(out)}: {n} frame(s), {fr[0].size[0]}x{fr[0].size[1]} px, {how}; preview "
+                 f"{tb.rel(preview)} shows frame(s) {', '.join(str(i + 1) for i in picks)}"]
         if sweep:
             lines.append(f"frames kept in {tb.rel(str(Path(items[0][0]).parent))}")
         lines += notes
