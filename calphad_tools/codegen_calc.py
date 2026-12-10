@@ -498,7 +498,8 @@ def _gen_map_phase_diagram(args, ctx: Ctx) -> str:
     elif kind == "ternary":
         Tk = mt._toK(a["temperature"], unit)
         conds.append(f"v.T: {_num(Tk)}")
-        conds += [f"v.X({els[1]!r}): (0, 1, {_num(step)})", f"v.X({els[2]!r}): (0, 1, {_num(step)})"]
+        m_els = sorted(els)     # mapped in alphabetical order (the corners only change the plot)
+        conds += [f"v.X({m_els[1]!r}): (0, 1, {_num(step)})", f"v.X({m_els[2]!r}): (0, 1, {_num(step)})"]
         strat = "TernaryStrategy"
     else:
         axis_el = _el(vary)
@@ -525,7 +526,8 @@ def _gen_map_phase_diagram(args, ctx: Ctx) -> str:
         checked = False
     else:
         unit_ = a["temperature_unit"]
-        crec = mt._recipe("", kind, els, ph, P, _conds_values(kind, a, unit_, xr, step),
+        crec = mt._recipe("", kind, sorted(els) if kind == "ternary" else els, ph, P,
+                          _conds_values(kind, a, unit_, xr, step),
                           mt._Units(unit_, cu, masses), unit_, True, xr, step, float(a["temperature_step"]))
         run_code = check_code(ctx, crec, check, float(a.get("time_limit_s") or 600.0),
                               grid_size(kind, bool(label_regions), check)).lstrip("\n")
@@ -641,7 +643,7 @@ def _gen_map_phase_diagram(args, ctx: Ctx) -> str:
         labels = label_helpers(ctx) + label_code(
             ctx, rec, db, "strategy.models", mapped=True, invariants=a.get("label_invariants", True),
             phase_labels=a.get("phase_labels"), style=_label_style(a.get("label_style"), shaded),
-            check_expr="mapping_check" if checked else None)
+            check_expr="mapping_check" if checked and (kind != "ternary" or list(els) == sorted(els)) else None)
         if not shaded:
             labels += f"prettify_legend(ax, {list(els)!r}, {a.get('phase_labels')!r})\n"
     fmts = a.get("formats")
@@ -1196,6 +1198,10 @@ def _isopleth_code(ctx, a, els, axis_el, fixed, png, png_name, colors, tC, cu, t
         helpers = (label_helpers(ctx) if label_regions else "") + isopleth_helpers(ctx)
     else:
         helpers = ""
+    if regions:     # a ZPF line the region check found to be no phase boundary is not drawn
+        plot = ("\ndrawn = [ln for i, ln in enumerate(lines)\n         if i not in {b[\"line\"] for b in "
+                "iso[\"check\"].get(\"not_boundaries\", [])}]   # (ZPF lines that are no phase boundary: not drawn)\n"
+                + plot.replace("for ln in lines", "for ln in drawn"))
     plot = (plot + ("\nfill_regions(ax, iso[\"regions\"][\"polygons\"])   # even numbers of phases (2, 4) aliceblue, "
                     "the rest white" if shaded and regions else ""))
     body = _T(_ISO_BODY, fixed=Ctx.py(fixed), axis=repr(axis_el), bal=repr(balance),
@@ -1207,10 +1213,8 @@ def _isopleth_code(ctx, a, els, axis_el, fixed, png, png_name, colors, tC, cu, t
               finish="ticks_in(ax)" if shaded else "ax.grid(alpha=0.25)", limits=limits,
               regions=regions.strip("\n"))
     body = helpers + textwrap.dedent(body) + "\n"
-    weight = cu.startswith("weight")
-    title = a.get("title") or (f"{system} isopleth, " + ", ".join(
-        f"{'w' if weight else 'x'}({k.capitalize()})={val:g}" for k, val in fixed.items())
-        + (" (mole fractions)" if weight else ""))
+    title = a.get("title") or (f"{system} isopleth, " + ", ".join(     # (fixed: mole fractions)
+        f"x({k.capitalize()})={val:g}" for k, val in fixed.items()))
     legend = _T(_LEGEND, lines="lines", ln_phases='[ln["zero_phase"]]', invs="invariants",
                 ltitle=', title="ZPF line of", title_fontsize=8') if not shaded else ""
     fmts = a.get("formats")
@@ -1218,7 +1222,8 @@ def _isopleth_code(ctx, a, els, axis_el, fixed, png, png_name, colors, tC, cu, t
         fmts = ["svg", "pdf"] if shaded or label_regions else []
     if shaded and not label_regions:      # no legend and no region labels: each ZPF line is named on the line
         legend = (_phase_names_source(ctx) + f"line_labels(ax, [(format_phase(ln['zero_phase'], {list(els)!r}, "
-                  f"{a.get('phase_labels')!r}), np.column_stack([ln['x'], ln['T']])) for ln in lines])\n")
+                  f"{a.get('phase_labels')!r}), np.column_stack([ln['x'], ln['T']])) for ln in "
+                  f"{'drawn' if regions else 'lines'}])\n")
     labels = ""
     if label_regions:
         from .region_labels import _db_elements, liquids_of
@@ -3135,7 +3140,8 @@ def _gen_plot_diagram_with_data(args, ctx: Ctx) -> str:
         code += (label_helpers(ctx) + "lines, invariants = strategy_lines(strategy, db, check_recipe)   # the checked "
                  "mapping's fields\n"
                  + label_code(ctx, rec, db, None, mapped=True, phase_labels=a.get("phase_labels"),
-                              style=_label_style(a.get("label_style"), shaded), check_expr="mapping_check"))
+                              style=_label_style(a.get("label_style"), shaded),
+                              check_expr="mapping_check" if list(els) == sorted(els) else None))
     code += f"fig.savefig(OUT / {png_name!r}, dpi=150, bbox_inches='tight')\n"
     fmts = a.get("formats")
     if fmts is None:
@@ -3206,9 +3212,11 @@ _TERN_DATA = '''
     '''
 
 _TERN_MAP = '''
-    # calculated isotherm: x axis = X(<<B>>) (bottom-right corner), y axis = X(<<C>>) (top corner)
-    strategy = TernaryStrategy(db, elements + ["VA"], phases, {v.X(<<Br>>): (0, 1, 0.02), v.X(<<Cr>>): (0, 1, 0.02),
-                                                               v.T: T_K, v.P: 101325, v.N: 1})
+    # calculated isotherm, mapped in alphabetical element order (the corners only change the plot): drawn with
+    # x axis = X(<<B>>) (bottom-right corner), y axis = X(<<C>>) (top corner)
+    strategy = TernaryStrategy(db, sorted(elements) + ["VA"], phases, {v.X(<<Mb>>): (0, 1, 0.02),
+                                                                       v.X(<<Mc>>): (0, 1, 0.02),
+                                                                       v.T: T_K, v.P: 101325, v.N: 1})
     '''
 
 _TERN_CALC = '''
@@ -3289,12 +3297,12 @@ def _gen_ternary_with_data(a, els, ctx: Ctx) -> str:
     if a.get("tdb"):            # the tool's mapping + check (mapping_check)
         from .mapping_check import grid_size
         ctx.mapped()
-        crec = {"kind": "ternary", "elements": list(els), "phases": list(ph), "P": 101325.0, "rename_disordered": True,
+        crec = {"kind": "ternary", "elements": sorted(els), "phases": list(ph), "P": 101325.0, "rename_disordered": True,
                 "composition_step": 0.02, "temperature_step": 10.0, "T_unit": "C" if celsius else "K", "T_K": T_K,
                 "comp": {"scale": 1.0, "weight": False}}
         ctx.need("from pycalphad.mapping import TernaryStrategy" + ("" if shaded else ", plot_ternary"))
         code = code.replace("KELVIN = 273.15\n", "KELVIN = 273.15\n" + mapping_check_helpers(ctx), 1)
-        code += _T(_TERN_MAP, B=B, C=C, Br=repr(B), Cr=repr(C)) + check_code(
+        code += _T(_TERN_MAP, B=B, C=C, Mb=repr(sorted(els)[1]), Mc=repr(sorted(els)[2])) + check_code(
             ctx, crec, check_mode(a.get("check_mapping")), 600.0, grid_size("ternary", bool(a.get("label_regions"))))
     if a.get("tdb") and shaded:
         code = code.replace("KELVIN = 273.15\n", "KELVIN = 273.15\n" + shaded_helpers(ctx), 1)
@@ -3319,7 +3327,8 @@ def _gen_ternary_with_data(a, els, ctx: Ctx) -> str:
         code += (label_helpers(ctx) + "lines, invariants = strategy_lines(strategy, db, check_recipe)   # the checked "
                  "mapping's fields\n"
                  + label_code(ctx, rec, db, None, mapped=True, phase_labels=a.get("phase_labels"),
-                              style=_label_style(a.get("label_style"), shaded), check_expr="mapping_check"))
+                              style=_label_style(a.get("label_style"), shaded),
+                              check_expr="mapping_check" if list(els) == sorted(els) else None))
     code += f"fig.savefig(OUT / {png_name!r}, dpi=150, bbox_inches='tight')\n"
     fmts = a.get("formats")
     if fmts is None:

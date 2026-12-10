@@ -21,7 +21,10 @@ incomplete, and nothing downstream checks them.  This pass uses equilibrium calc
    node is confirmed by point equilibria (pdens PDENS) between its phases within 15 K: where they switch from one
    two-phase pair to another, the invariant is solved and checked at T -/+ 0.5 to 2 K; a ternary tie-triangle by
    equilibrium inside it.  A confirmed node is added (invariant line / tie-triangle) and the lines that start there
-   are traced; lines of its phases that end just short of it are joined to it.
+   are traced; lines of its phases that end just short of it are joined to it.  Finally (ternary) a tie-triangle
+   is metastable if any mapped phase state (another triangle's vertex, a traced tie-line end) lies below the plane
+   of its chemical potentials - no equilibrium needed, so two overlapping triangles are never both kept even where
+   pycalphad's global minimisation misses the stable set (Al-Cr-Ni 1000 °C: γ + γ' + α vs γ + β + α).
 4. **Missing boundaries** - an equilibrium grid (phase_regions.equilibrium_grid; the region labels reuse it) is
    compared with the two-phase fields of the traced lines; a connected area of grid cells (at least MIN_CELLS, not
    a one-row / one-column sliver) whose two-phase equilibrium no traced field covers is a missing boundary.
@@ -829,6 +832,54 @@ def _validate_nodes(ctx: _Ctx, strategy, rep: Dict) -> None:
         strategy.node_queue._current_node_index = len(keep)
 
 
+def _drop_metastable_triangles(ctx: _Ctx, strategy, rep: Dict) -> None:
+    """Ternary isotherm: a tie-triangle is metastable if a phase state found anywhere else in the mapping (a vertex
+    of another tie-triangle, a point of a traced line) lies more than NODE_G_TOL below the plane of its chemical
+    potentials: that phase would have a driving force to form.  The point equilibria of _validate_nodes cannot
+    always tell (pycalphad's global minimisation can miss the stable set too, e.g. Al-Cr-Ni 1000 °C: γ + γ' + α
+    next to γ + β + α); this test needs no equilibrium, only the mapped states, so two overlapping tie-triangles
+    are never both kept."""
+    if ctx.kind != "ternary":
+        return
+    nodes = [n for n in strategy.node_queue.nodes if len(n.stable_composition_sets) == 3]
+    if len(nodes) < 2:
+        return
+    wit_X, wit_G, wit_n = [], [], []                # witness phase states: (full X, G, name)
+    for n in nodes:
+        for c in n.stable_composition_sets:
+            wit_X.append(np.asarray(c.X, float))
+            wit_G.append(float(c.energy))
+            wit_n.append(compset_names([c], ctx.info)[0])
+    for z in strategy.zpf_lines:
+        for p in z.points:
+            for c in p.stable_composition_sets:
+                wit_X.append(np.asarray(c.X, float))
+                wit_G.append(float(c.energy))
+                wit_n.append(compset_names([c], ctx.info)[0])
+    wit_X, wit_G = np.array(wit_X), np.array(wit_G)
+    drop = []
+    for n in nodes:
+        mu = np.asarray(n.chemical_potentials, float)
+        if mu.shape[0] != wit_X.shape[1] or not np.all(np.isfinite(mu)):
+            continue
+        dG = wit_X @ mu - wit_G                     # > 0: that state lies below the node's plane
+        dG[~np.isfinite(dG)] = -np.inf
+        k = int(np.argmax(dG))
+        if dG[k] > NODE_G_TOL:
+            names, X, T = _vertices(ctx, n)
+            drop.append(n)
+            rep["nodes_rejected"].append({
+                "phases": _phase_text(key_of(names)), "T_K": round(T, 2), "dG_J_per_mol": round(float(dG[k]), 1),
+                "equilibrium_there": None, "reason": "metastable",
+                "below_its_plane": {"phase": wit_n[k],
+                                    **{f"X({e})": round(float(wit_X[k][i]), 4)
+                                       for e, i in zip(ctx.els, ctx.cs_index)}},
+                "compositions": {nm: [round(float(x), 5) for x in xx] for nm, xx in zip(names, X)}})
+    if drop:
+        strategy.node_queue.nodes[:] = [n for n in strategy.node_queue.nodes if not any(n is d for d in drop)]
+        strategy.node_queue._current_node_index = len(strategy.node_queue.nodes)
+
+
 def _join_nodes(ctx: _Ctx, strategy, nodes, rep: Dict, dT: float = 5.0, dx: float = 0.015) -> None:
     """A line of two of a confirmed node's phases that ends just short of it (within dT K and dx in composition of
     the node's two vertices) gets the node's tie-line as its last point, so its boundaries meet the invariant."""
@@ -890,9 +941,13 @@ def grid_size(kind: str, labels: bool = True, mode: str = "auto") -> Tuple[int, 
     return tuple(max(10, k // 2) for k in n)
 
 
-def reuse_grid(report: Optional[Dict], xlim, ylim, n=None, rename: bool = True):
-    """The check's equilibrium grid, if it was computed for these axis limits and grid size (else None)."""
+def reuse_grid(report: Optional[Dict], xlim, ylim, n=None, rename: bool = True, elements=None):
+    """The check's equilibrium grid, if it was computed for these axis limits and grid size (else None); elements:
+    the plotted element order (a ternary mapped in alphabetical order but drawn with other corners: None)."""
     if not report or report.get("grid") is None or not rename:
+        return None
+    if elements is not None and report.get("grid_elements") is not None \
+            and list(report["grid_elements"]) != list(elements):
         return None
     if n is not None and list(report.get("grid_n") or []) != list(n):
         return None
@@ -1286,6 +1341,7 @@ def check_and_repair(strategy, db, recipe: Dict, *, mode: str = "auto", grid: Op
             grid = None
     rep["grid"], rep["grid_lim"] = grid, [list(map(float, xlim)), list(map(float, ylim))]
     rep["grid_n"] = list(grid_n)
+    rep["grid_elements"] = list(recipe["elements"])     # (its plot coordinates: a ternary's corners)
     t2 = time.time()
     end = min(end + (t2 - t1), hard)     # the grid is shared with the region labels: not part of the budget
     if grid is not None:
@@ -1308,6 +1364,7 @@ def check_and_repair(strategy, db, recipe: Dict, *, mode: str = "auto", grid: Op
     _join_nodes(ctx, strategy, rep.pop("_nodes"), rep)
     _drop_degenerate_nodes(ctx, strategy, rep)
     _validate_nodes(ctx, strategy, rep)
+    _drop_metastable_triangles(ctx, strategy, rep)
     rep["complete"] = rep["unchecked"] == 0
     rep["seconds"] = {"validate": round(t1 - t0, 2), "grid": round(t2 - t1, 2),
                       "repair": round(time.time() - t2, 2), "total": round(time.time() - t0, 2),
@@ -1350,6 +1407,12 @@ def report_text(rep: Dict, recipe: Dict) -> str:
             x = pure[[k for k in pure if k.startswith("X(")][0]]
             note = (f"; it sat on pure {recipe['elements'][0 if x < 0.5 else 1].capitalize()}'s "
                     f"{pure['phases'][0]}/{pure['phases'][1]} transition at the edge")
+        if nd.get("reason") == "metastable":
+            b = nd["below_its_plane"]
+            parts.append(f"metastable {what} ({nd['phases']}) rejected - {b['phase']} at "
+                         + ", ".join(f"{k}={val:.3f}" for k, val in b.items() if k.startswith("X("))
+                         + f" lies {nd['dG_J_per_mol']:g} J/mol below its plane")
+            continue
         parts.append(f"spurious {what}{at} ({nd['phases']}) rejected - not an equilibrium (equilibrium there: "
                      f"{nd['equilibrium_there']}){note}")
     for nd in rep.get("nodes_added", []):

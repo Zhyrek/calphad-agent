@@ -22,7 +22,8 @@ the lines and checked by equilibrium:
    it are not the equilibrium ones); otherwise it is two regions no traced line separates: split by the nearest
    grid node, and reported.  Along every ZPF line (every ``CHECK_STEP`` pt) the regions ``SIDE`` pt on either
    side must differ by its zero-fraction phase; a line where they do not on most of its length is checked by two
-   point equilibria and, if confirmed, reported as not a phase boundary;
+   point equilibria and, if confirmed, reported as not a phase boundary (``not_boundaries``: its index in the lines;
+   the diagram does not draw it);
 4. **outlines** - the wall cells go to the nearest area; the outline of each region (a contour of its cells) has
    every vertex within 1.5 cells of a drawn line moved onto that line, and the vertices beyond the frame onto the
    frame, then it is simplified.  So the fill meets the black lines exactly (it neither crosses nor falls short of
@@ -558,7 +559,7 @@ def isopleth_regions(ax, lines: Sequence[Dict], invariants: Sequence[Dict], grid
                     got.append(g_)
                 if all(g for g in got) and not differ(got[0], got[1], z):
                     xy = np.asarray(lines[i]["xy"], float)
-                    rep["not_boundaries"].append({"zero_phase": lines[i]["zero_phase"],
+                    rep["not_boundaries"].append({"zero_phase": lines[i]["zero_phase"], "line": i,
                                                   "x": [float(np.nanmin(xy[:, 0])), float(np.nanmax(xy[:, 0]))],
                                                   "y": [float(np.nanmin(xy[:, 1])), float(np.nanmax(xy[:, 1]))],
                                                   "equilibrium_sides": [" + ".join(g) for g in got]})
@@ -583,7 +584,7 @@ def iso_check_text(rep: Dict, fmt_x: Callable = lambda v: f"{v:.3g}", fmt_y: Cal
     for b in rep.get("not_boundaries", []):
         parts.append(f"ZPF line of {b['zero_phase']} (x {fmt_x(b['x'][0])}–{fmt_x(b['x'][1])}, "
                      f"T {fmt_y(b['y'][0])}–{fmt_y(b['y'][1])}) is not a phase boundary by equilibrium "
-                     f"({b['equilibrium_sides'][0]} | {b['equilibrium_sides'][1]})")
+                     f"({b['equilibrium_sides'][0]} | {b['equilibrium_sides'][1]}) - not drawn")
     for c in rep.get("grid_nodes_corrected", []):
         parts.append(f"{c['nodes']} grid node(s) inside {c['region']} gave {c['phases']}, higher in Gibbs energy "
                      f"than {c['region']} there (missed minimum): not a region")

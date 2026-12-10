@@ -813,7 +813,7 @@ def label_diagram(ax, regions: Dict, grid: Optional[Dict] = None, key_at: Option
             t = _draw(ax, s, xy, fs, ang, st, gid_for("phase_label:", ".".join(key)),
                       {"kind": "region", "key": list(key)})
             _mark_text(R, placed, t, renderer)
-            record(t, "region", key, xy, fs, ang, v)
+            record(t, "region", key, xy, fs, ang, v, **({"from_grid": True} if r.get("src") == "grid" else {}))
             placed_ok = True
             break
         if not placed_ok:
@@ -907,6 +907,12 @@ def label_diagram(ax, regions: Dict, grid: Optional[Dict] = None, key_at: Option
     for k in sorted(set(grid_only)):
         report["skipped"].append({"label": region_label(k.split("+"), elements, phase_labels, liquids),
                                   "reason": "small area found by the equilibrium grid but not drawn by the mapping"})
+    if kind == "ternary":       # a three-phase area named from the grid: the mapping traced no tie-triangle there
+        for lab in report["labels"]:
+            if lab.get("from_grid") and len(lab["key"]) == 3:
+                report["warnings"].append(f"{lab['text']}: three-phase area named from the equilibrium grid - no "
+                                          f"tie-triangle was traced there (its corners are not known; it is not "
+                                          f"in the list of tie-triangles)")
     report["n_obstacle_points"] = n_pts
     return report
 

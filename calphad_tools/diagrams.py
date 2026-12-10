@@ -153,9 +153,11 @@ def plot_ternary(tdb: str, elements: Sequence[str], temperature: float, out_png:
               "T_unit": "C" if units.upper() == "C" else "K", "comp": {"scale": 1.0, "weight": False}}
     with warnings.catch_warnings():
         warnings.simplefilter("ignore")    # ternplot, with the mapping check (mapping_check) between map and plot
-        strategy = TernaryStrategy(db, [a, b, c, "VA"], ph,
-                                   {v.X(b): (0, 1, step), v.X(c): (0, 1, step), v.T: T, v.P: pressure, v.N: 1})
-        check = map_and_check(strategy, db, recipe, check_mapping, grid_n=grid_size("ternary", labels=False))
+        m = sorted([a, b, c])   # mapped in alphabetical order: the corners only change the plot (mapping_recipe)
+        strategy = TernaryStrategy(db, m + ["VA"], ph,
+                                   {v.X(m[1]): (0, 1, step), v.X(m[2]): (0, 1, step), v.T: T, v.P: pressure, v.N: 1})
+        check = map_and_check(strategy, db, {**recipe, "elements": m}, check_mapping,
+                              grid_n=grid_size("ternary", labels=False))
         pc_plot_ternary(strategy, x=v.X(b), y=v.X(c), ax=ax, tielines=tielines, tieline_color=TIELINE_COLOR)
         ax.set_xlim(0, 1)
         ax.set_ylim(0, 1)

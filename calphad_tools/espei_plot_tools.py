@@ -123,7 +123,7 @@ def _stored(ax, recipe, style, db, strat, check) -> Dict:
     from .region_labels import GRID_N
     out = {"recipe": recipe, "style": style,
            "regions": regions_from_lines(*strategy_lines(strat, db, recipe), recipe, db)}
-    grid = reuse_grid(check, ax.get_xlim(), ax.get_ylim(), GRID_N[recipe["kind"]])
+    grid = reuse_grid(check, ax.get_xlim(), ax.get_ylim(), GRID_N[recipe["kind"]], elements=recipe["elements"])
     if grid is not None:
         out.update(grid=grid, grid_lim=[list(ax.get_xlim()), list(ax.get_ylim())])
     return out
@@ -160,7 +160,8 @@ def _ternary_with_data(tb, els, datasets_dir, tdb, T_K, off, phases, output_png,
         else:
             ph = ph or sorted(data_phases)
         legend = _consistent_legend(sorted(set(ph) | data_phases))
-        conds = {v.X(b): (0, 1, 0.02), v.X(c): (0, 1, 0.02), v.T: T_K, v.P: 101325, v.N: 1}
+        m_els = sorted(els)     # mapped in alphabetical order: the corners only change the plot (mapping_recipe)
+        conds = {v.X(m_els[1]): (0, 1, 0.02), v.X(m_els[2]): (0, 1, 0.02), v.T: T_K, v.P: 101325, v.N: 1}
         recipe = {"kind": "ternary", "tdb": str(Path(tb._find_tdb(tdb)).resolve()) if tdb else None,
                   "elements": list(els), "phases": list(ph), "P": 101325.0, "rename_disordered": True,
                   "composition_step": 0.02, "temperature_step": 10.0, "T_unit": "C" if off else "K",
@@ -169,8 +170,10 @@ def _ternary_with_data(tb, els, datasets_dir, tdb, T_K, off, phases, output_png,
         if tdb:                 # mapping + its check / repair (mapping_check), then the plot
             from pycalphad.mapping import TernaryStrategy, plot_ternary
             from .mapping_check import grid_size, map_and_check
-            strat = TernaryStrategy(db, [a, b, c, "VA"], ph, conds)
-            check = map_and_check(strat, db, recipe, check_mapping, grid_n=grid_size("ternary", bool(label_regions)))
+            from .phase_regions import mapping_recipe
+            strat = TernaryStrategy(db, m_els + ["VA"], ph, conds)
+            check = map_and_check(strat, db, mapping_recipe(recipe), check_mapping,
+                                  grid_n=grid_size("ternary", bool(label_regions)))
         if tdb and shaded:      # grey boundaries and tie-triangle edges, no tie-lines (diagram_style)
             ds.draw_shaded(ax, *ds.strategy_boundaries(strat, v.X(b), v.X(c)), kind="ternary")
         elif tdb:

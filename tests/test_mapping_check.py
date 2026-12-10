@@ -184,7 +184,10 @@ def test_check_off_is_raw_pycalphad(tb):
     text, _ = call(tb, "map_phase_diagram", {"tdb": "FeNi-00Ans-2SL.tdb", "elements": ["FE", "NI"], "tmin": 573,
                                              "tmax": 1973, "output_prefix": "feni_off", "formats": [],
                                              "check_mapping": "off", "label_regions": False})
-    assert "mapping check" not in text
+    # said (a rerun that kept check_mapping off is not mistaken for a checked diagram), nothing else checked
+    assert [ln for ln in text.splitlines() if "mapping check" in ln] == [
+        "mapping check: off (check_mapping=\"off\": pycalphad's lines as traced, unchecked - metastable traces are "
+        "not trimmed; \"auto\" checks them)"]
     summ = json.loads((Path(tb.out) / "feni_off.json").read_text())
     assert summ["mapping_check"]["mode"] == "off"
     db = Database(str(TDBS / "FeNi-00Ans-2SL.tdb"))
