@@ -1984,7 +1984,11 @@ class OpWriter:
                 self.emit(f"ax.set_{k}({op[k]!r})")
                 setattr(axm, k, op[k])
         if "grid" in op:
-            self.emit(f"ax.grid({bool(op['grid'])}, alpha=0.35)")
+            if op["grid"]:
+                self.emit("ax.grid(True, alpha=0.35)")
+            else:
+                self.emit("ax.grid(False)")
+                self.emit("ax.grid(False, which='minor')")
         if "aspect" in op:
             self.emit(f"ax.set_aspect({lit(op['aspect'])})")
         if op.get("invert_x"):
@@ -2054,13 +2058,22 @@ class OpWriter:
         props = {k: op[k] for k in ("color", "linewidth", "linestyle", "alpha", "marker", "markersize", "zorder",
                                     "visible", "edgecolor", "facecolor") if k in op}
         self.helpers("find_artists")
-        self.emit(f"for artist in find_artists(ax, {op['match']!r}):")
+        if "new_label" in op:
+            self.emit(f"matched = find_artists(ax, {op['match']!r})")
+            self.emit("old_labels = {artist.get_label() for artist in matched}")
+            self.emit("for artist in matched:")
+        else:
+            self.emit(f"for artist in find_artists(ax, {op['match']!r}):")
         if props:
             self.emit(f"    for prop, value in {lit(props)}.items():")
             self.emit("        if hasattr(artist, 'set_' + prop):")
             self.emit("            getattr(artist, 'set_' + prop)(value)")
         if "new_label" in op:
             self.emit(f"    artist.set_label({op['new_label']!r})")
+            self.emit("if ax.get_legend() is not None:   # rename the existing legend entry (no duplicate)")
+            self.emit("    for text in ax.get_legend().get_texts():")
+            self.emit("        if text.get_text() in old_labels:")
+            self.emit(f"            text.set_text({op['new_label']!r})")
         if not props and "new_label" not in op:
             self.emit("    pass")
 
@@ -4007,6 +4020,9 @@ def gen_edit_figure(args: Dict, ctx: Ctx) -> str:
     head: List[str] = []
     if raster:
         cal = args.get("calibration")
+        if cal and "pixel_box" not in cal and any(k in cal for k in ("x", "y", "axes")):
+            from .digitize import raster_calibration       # the digitize spec, resolved as edit_figure did
+            cal = raster_calibration(p, cal.get("axes") or cal)
         fm = FigModel()
         am = AxModel("ax", xscale=(cal or {}).get("xscale", "linear"), yscale=(cal or {}).get("yscale", "linear"))
         fm.top.append(am)

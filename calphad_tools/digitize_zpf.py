@@ -522,7 +522,13 @@ def satisfies(cat: tuple, c: Dict, liquid: str) -> bool:
 # categories from sets of phases around a point
 # ---------------------------------------------------------------------------------------------------------
 INFO_FLAGS = ("phase pair set with its drawn tie-line", "tie-triangle corner (three points", "composition clipped",
-              "excluded by request")
+              "excluded by request", "liquidus branch chosen with the digitized eutectic",
+              "used for the invariant temperature only")
+
+
+def info_notes_of(p: "DPoint") -> List[str]:
+    """Informational notes on a point (how it was assigned) - not a reason to look at it."""
+    return [f for f in p.flags if f.startswith(INFO_FLAGS)]
 
 
 def warnings_of(p: "DPoint") -> List[str]:
@@ -859,7 +865,8 @@ class FigureRegions:
             lab = self.labels.get(rid)
             m = self.reg == rid
             if lab is None:
-                tint[m] = (*to_rgb("#999999"), 0.35)
+                if len(self.info["regions"]) > 1:      # (one region = no drawn lines: do not grey the whole plot)
+                    tint[m] = (*to_rgb("#999999"), 0.35)
                 continue
             key = tuple(sorted(lab["phases"]))
             col = set_col.setdefault(key, pal[len(set_col) % len(pal)])
@@ -1854,8 +1861,12 @@ def convert(components: Sequence[str], out_dir: str, csvs: Sequence[str] = (), p
         res["summary_csv"] = write_summary(res, summary_csv)
     if figr is not None and preview_png:
         n_un = sum(1 for p in pts if not p.excluded and not p.category)
+        drawn = bool(regions) or len(figr.info.get("regions") or []) > 1
         res["preview_png"] = figr.preview(pts, preview_png, rows=rows,
-                                          title=f"regions from the drawn lines; {len(pts)} points"
+                                          title=(f"regions from the drawn lines; {len(pts)} points" if drawn else
+                                                 f"assigned points (no region lines drawn in the figure; "
+                                                 f"{'TDB' if inf is not None else 'given'} assignments); "
+                                                 f"{len(pts)} points")
                                           + (f", {n_un} unassigned" if n_un else "")
                                           + "; dashed: rows with several compositions")
     if overlay_png:
@@ -2025,8 +2036,9 @@ def result_text(res: Dict, rel=str) -> str:
     else:
         L.append(f"ternary isotherm {'-'.join(sysm.elements)} at {sysm.T_fixed:.2f} K; independent "
                  f"X({sysm.indep[0]}), X({sysm.indep[1]}) (from {sysm.comp_unit})")
-    if res["names"]:
-        L.append("phase names: " + ", ".join(f"{k} -> {v}" for k, v in res["names"].items() if k != v)
+    renamed = [f"{k} -> {v}" for k, v in (res["names"] or {}).items() if k != v]
+    if renamed or res["name_notes"]:
+        L.append("phase names: " + (", ".join(renamed) or "used as given")
                  + (f" ({'; '.join(res['name_notes'])})" if res["name_notes"] else "")
                  + ". ESPEI phase names must match the phase models you will fit.")
     figr = res.get("figr")
@@ -2070,6 +2082,10 @@ def result_text(res: Dict, rel=str) -> str:
                      + f" -> {_cat_label(p.category) if p.category else 'unassigned'}: {'; '.join(warnings_of(p))}")
         if len(fl) > 25:
             L.append(f"  ... {len(fl) - 25} more in the summary CSV")
+    n_info = sum(1 for p in pts if info_notes_of(p) and not warnings_of(p))
+    if n_info:
+        L.append(f"{n_info} other point(s) carry informational notes only (how they were assigned, e.g. the liquidus "
+                 "branch) - not flagged; see the summary CSV")
     if res["check"]["invalid"]:
         L.append("INVALID: " + json.dumps(res["check"]["invalid"])[:600])
     if res["files"]:
