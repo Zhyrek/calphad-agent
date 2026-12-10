@@ -1269,13 +1269,15 @@ def _cond_values_code(val, lab: str, celsius: bool):
     return code, (arr + KELVIN if celsius else arr), note
 
 
-def _conditions(ctx: Ctx, db, els, conditions: Dict, unit: str):
+def _conditions(ctx: Ctx, db, els, conditions: Dict, unit: str, per_point: bool = False):
     """Generation-time parse of a conditions dict -> (list of (label, prop code, value code, values, note),
-    note about W->X conversion).  Mirrors props.parse_conditions + props._w_to_x."""
+    note about W->X conversion).  Mirrors props.parse_conditions + props._w_to_x.  With per_point (as
+    equilibrium_property_plot), a varying W(EL) of a binary is solved as X(EL): its prop code is then v.X(EL) while
+    the value code gives the W values (the caller converts them, see _w_points_code)."""
     import numpy as np
     from . import props
     conds, labels, varying, values = props.parse_conditions(conditions, els, unit)
-    wnote = props._w_to_x(db, els, conds, labels, values)
+    wnote = props._w_to_x(db, els, conds, labels, values, per_point=per_point)
     raw = {}
     for k, val in conditions.items():
         ku = str(k).strip().upper().replace(" ", "")
@@ -1288,6 +1290,8 @@ def _conditions(ctx: Ctx, db, els, conditions: Dict, unit: str):
         m = re.fullmatch(r"(X|W|MU)\(([A-Z][A-Z]?)\)", lab)
         if lab in ("T", "P", "N"):
             pcode = f"v.{lab}"
+        elif m and m.group(1) == "W" and str(labels[lab]).startswith("X_"):
+            pcode = f"v.X({m.group(2)!r})"                 # W values converted to X point by point
         elif m:
             pcode = f"v.{m.group(1)}({m.group(2)!r})"
         else:
@@ -1394,8 +1398,9 @@ for idx in np.ndindex(*shape):
 '''
 
 _XSUM = '''
-bad = np.sum([<<xgrids>>], axis=0) > 1 + 1e-9      # outside the composition triangle
-stable[bad] = "(X sum > 1)"
+xsum = np.sum([<<xgrids>>], axis=0)
+stable[xsum > 1 + 1e-9] = "(X sum > 1)"                            # outside the composition triangle
+stable[(np.abs(xsum - 1) <= 1e-9) & ~converged] = "(balance = 0)"  # on the edge, not converged
 '''
 
 _MERGE_DISORDERED = '''
@@ -1500,8 +1505,8 @@ def _quantity_code(ctx: Ctx, db, els, q_raw: str):
         p1, p2 = m_t0.groups()
         ctx.need("from pycalphad.property_framework import T0",
                  "from pycalphad.property_framework.metaproperties import find_first_compset")
-        return f"T0({p1},{p2})", (f"Guarded(T0(find_first_compset({p1!r}, wks), find_first_compset({p2!r}, wks), "
-                                  "None))"), "meta", None
+        return f"T0({p1},{p2})", (f"Guarded(T0Branch(find_first_compset({p1!r}, wks), find_first_compset({p2!r}, "
+                                  "wks), None))"), "meta", None
     if q.startswith("Y(") and "*" in q:
         ctx.fallback("wildcard site fractions Y(...*...) are expanded against the toolkit's phase records")
     from pycalphad.property_framework import as_property
@@ -1560,9 +1565,13 @@ def _gen_equilibrium_property_plot(args, ctx: Ctx) -> str:  # noqa: C901 - one l
     els = props._check_elements(db, a["elements"])
     ph = props._resolve_phases(db, els, a.get("phases"), a.get("exclude_phases"))
     qs = [a["quantities"]] if isinstance(a["quantities"], str) else list(a["quantities"])
-    conds, wnote = _conditions(ctx, db, els, a["conditions"], unit)
+    conds, wnote = _conditions(ctx, db, els, a["conditions"], unit, per_point=True)
+    w_as_x = {c[0]: c[0].replace("W(", "X(", 1) for c in conds if c[0].startswith("W(") and c[1].startswith("v.X(")}
+
+    def axis_str(lab):
+        return _prop_str(w_as_x.get(lab, lab))
     varying = [c[0] for c in conds if len(c[3]) > 1]
-    axis_labels = sorted(varying, key=_prop_str)
+    axis_labels = sorted(varying, key=axis_str)
     shape = tuple(len(c[3]) for lab in axis_labels for c in conds if c[0] == lab)
 
     # output files as the tool named them
@@ -1589,18 +1598,25 @@ def _gen_equilibrium_property_plot(args, ctx: Ctx) -> str:  # noqa: C901 - one l
             "KELVIN = 273.15\n\n"]
     code.append("# equilibrium conditions (T in K" + (", given in °C" if celsius else "") + ")"
                 + (f"; {wnote}" if wnote else "") + "\n")
-    names = {}
+    names, cvars = {}, {}
     for lab, pcode, vcode, arr, note in conds:
         var = _var(lab)
-        names[lab] = var
+        names[lab] = cvars[lab] = var
         code.append(f"{var} = {vcode}" + (f"   # {note}" if note else "") + "\n")
-    code.append("conds = {" + ", ".join(f"{pcode}: {names[lab]}" for lab, pcode, *_ in conds) + "}\n\n")
+        if lab in w_as_x:              # pycalphad's W conditions converge poorly: solve at the equivalent X
+            el = lab[2:-1]
+            bal = [e for e in els if e != el][0]
+            m_el, m_bal = (float(db.refstates[e]["mass"]) for e in (el, bal))
+            cvars[lab] = _var(w_as_x[lab])
+            code.append(f"{cvars[lab]} = ({var} / {m_el!r}) / ({var} / {m_el!r} + (1 - {var}) / {m_bal!r})"
+                        f"   # {lab} -> X({el}) point by point (atomic masses {el} {m_el:g}, {bal} {m_bal:g})\n")
+    code.append("conds = {" + ", ".join(f"{pcode}: {cvars[lab]}" for lab, pcode, *_ in conds) + "}\n\n")
     code.append("# solve all equilibria once; properties are then evaluated from the stored solution\n"
                 "wks = Workspace(database=db, components=comps, phases=phases, conditions=conds)\n")
     if axis_labels:
         code.append(f"axes = {Ctx.py(axis_labels)}   # varying conditions = dimensions of every result array "
                     "(pycalphad sorts them)\n"
-                    f"assert [str(k) for k in wks.condition_axis_order] == {Ctx.py([_prop_str(x) for x in axis_labels])}\n"
+                    f"assert [str(k) for k in wks.condition_axis_order] == {Ctx.py([axis_str(x) for x in axis_labels])}\n"
                     f"grid = dict(zip(axes, np.meshgrid({', '.join('np.atleast_1d(' + names[x] + ')' for x in axis_labels)}, "
                     "indexing='ij')))\n"
                     "shape = grid[axes[0]].shape\n")
@@ -1613,6 +1629,8 @@ def _gen_equilibrium_property_plot(args, ctx: Ctx) -> str:  # noqa: C901 - one l
     code.append("\n" + _T(_EQP_HELPERS))
     if any(k == "meta" for _, _, _, k, _ in qinfo):
         code.append(_T(_GUARDED))
+    if any("T0Branch(" in pc for _, _, pc, _, _ in qinfo):
+        code.append("\n\n" + props.T0_CODE.strip() + "\n")
     if any("driving_force_in" in pc for _, _, pc, _, _ in qinfo):
         code.append("\n\ndef driving_force_in(phase, units):\n    df = DrivingForce(phase)\n"
                     "    df.display_units = units\n    return df\n")
@@ -1660,6 +1678,9 @@ def _gen_equilibrium_property_plot(args, ctx: Ctx) -> str:  # noqa: C901 - one l
         code.append("REFERENCE = {" + ", ".join(
             f"{q!r}: ({extra[0]!r}, {refs[q]!r}, {kind!r})" for q, lab, pc, kind, extra in qinfo
             if kind in ("acr", "mur")) + "}   # quantity: (element, reference phase, kind)\n")
+    if any("T0Branch(" in pc for _, _, pc, _, _ in qinfo) and "T" not in axis_labels:
+        loop += ["        if lab.startswith('T0('):   # roots on the other crossing of the GM curves -> NaN",
+                 "            arr, n_other = keep_t0_branch(arr, prop.inner.slopes)"]
     loop += [
         "        if lab.startswith('NP('):",
         "            arr = np.where(converged & ~np.isfinite(arr), 0.0, arr)   # phase absent at a solved point: 0",
@@ -2000,7 +2021,8 @@ def _gen_step_map(args, ctx: Ctx) -> str:  # noqa: C901
         conds = {<<conds>>}
         KELVIN = 273.15
 
-        # step calculation along <<axis_name>> (pycalphad StepStrategy)
+        # step calculation along <<axis_name>> (pycalphad StepStrategy).  The step follows composition sets and can
+        # lose one (e.g. report a solvus too low); the tool cross-checks the result with pycalphad.equilibrium().
         strategy = StepStrategy(db, comps, phases, conds)
         strategy.do_map()
 
@@ -2427,34 +2449,25 @@ def _gen_export_equilibrium_data(args, ctx: Ctx) -> str:
 _LIQUIDUS = '''
 
 def fully_liquid_start(tmax=4000.0):
-    """Lowest temperature of a 25 K grid (600 K .. tmax) above which the alloy is fully liquid, + 30 K."""
+    """Lowest temperature of a 25 K grid (600 K .. tmax) above which the alloy is fully liquid, + 30 K
+    (grid points where the equilibrium did not converge are skipped)."""
     T = np.arange(600.0, tmax + 1, 25.0)
     eq = equilibrium(db, comps, phases, {v.T: T, v.P: 101325, v.N: 1, **composition})
     liquid_fraction = np.nansum(np.where(np.squeeze(eq.Phase.values) == liquid, np.squeeze(eq.NP.values), 0.0),
                                 axis=-1)
     full = liquid_fraction > 1 - 1e-8
-    idx = len(full) - 1
-    while idx > 0 and full[idx - 1]:
-        idx -= 1
-    return float(T[idx] + 30.0)
+    conv = np.nonzero(np.isfinite(np.squeeze(eq.GM.values)))[0]
+    if not len(conv) or not full[conv[-1]]:
+        raise ValueError("the alloy is not fully liquid at any converged temperature; set T_start by hand")
+    k = len(conv) - 1
+    while k > 0 and full[conv[k - 1]]:
+        k -= 1
+    return float(T[conv[k]] + 30.0)
 '''
 
 _SCHEIL_BODY = '''
 
-# scheil names disordered states of order/disorder models A2_BCC / A1_FCC: use BCC_A2 / FCC_A1 if the TDB has them
-def rename_disordered(res):
-    present = {p for p, amounts in res.cum_phase_amounts.items() if amounts and amounts[-1] > 0}
-    renames = {}
-    for name in list(res.phase_amounts):
-        m = re.fullmatch(r"([A-Z]\\d+)_([A-Z]+)", name)
-        alt = f"{m.group(2)}_{m.group(1)}" if m else None
-        if alt and alt in db.phases and alt not in present and alt not in renames.values():
-            renames[name] = alt
-    for old, new in renames.items():
-        for d in (res.phase_amounts, res.cum_phase_amounts, res.phase_compositions):
-            if old in d:
-                d[new] = d.pop(old)
-
+<<rename>>
 
 def write_csv(res, name):
     df = res.to_dataframe(include_zero_phases=False)
@@ -2469,7 +2482,7 @@ def summary(res, label):
     print(f"{label}: first solid at {first} K, ends at {T[-1]:.2f} K, converged={res.converged}")
 
 
-rename_disordered(scheil)
+rename_disordered(scheil, db)
 write_csv(scheil, <<scsv>>)
 summary(scheil, "Scheil")<<eqpart>>
 
@@ -2548,11 +2561,12 @@ def _gen_scheil(args, ctx: Ctx) -> str:
     tconv = "np.asarray(scheil.temperatures) - KELVIN" if tC else "np.asarray(scheil.temperatures)"
     eqpart = eqline = ""
     if a["include_equilibrium"]:
-        eqpart = (f"\nrename_disordered(equil)\nwrite_csv(equil, {csvs['_equilibrium.csv']!r})\n"
+        eqpart = (f"\nrename_disordered(equil, db)\nwrite_csv(equil, {csvs['_equilibrium.csv']!r})\n"
                   "summary(equil, 'Equilibrium')")
         eqline = ("\nax.plot(equil.fraction_solid, " + tconv.replace("scheil.", "equil.")
                   + ', color="#ff7f0e", lw=1.8, ls="--", label="Equilibrium")')
-    code += "\n\n" + _T(_SCHEIL_BODY, scsv=repr(csvs["_scheil.csv"]), eqpart=eqpart, colors=Ctx.py(colors, 9),
+    from .scheil_names import RENAME_CODE
+    code += "\n\n" + _T(_SCHEIL_BODY, rename=RENAME_CODE.strip(), scsv=repr(csvs["_scheil.csv"]), eqpart=eqpart, colors=Ctx.py(colors, 9),
                tconv_s=tconv, eqline=eqline, tlabel=repr(_T_label(tC)), title=repr(title), png=repr(png_name))
     return code
 

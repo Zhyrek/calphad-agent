@@ -36,7 +36,8 @@ PACKAGES = ["pycalphad", "espei", "numpy", "scipy", "matplotlib", "pandas", "xar
 SECRET_KEY_RE = re.compile(r"key|token|secret|password", re.I)
 SECRET_VALUE_RE = re.compile(r"\b(sk-[A-Za-z0-9_\-]{16,}|sk-ant-[A-Za-z0-9_\-]{16,}|ghp_[A-Za-z0-9]{20,})")
 REDACTED = "[REDACTED]"
-OUTPUT_ARG_RE = re.compile(r"^(output.*|out|.*_output|output_name|output_dir|save_as|dest.*)$", re.I)
+OUTPUT_ARG_PATTERN = r"^(output.*|out|.*_output|output_name|output_dir|save_as|dest.*)$"
+OUTPUT_ARG_RE = re.compile(OUTPUT_ARG_PATTERN, re.I)
 SKIP_EXPORT = {"session_log", "export_session", "provenance", "ask_user", "recent_results",
                "rerun_call", "package_feedback", "report_problem", "tool_help"}   # rerun_call: its inner call is logged (and replayed) on its own
 TEXT_EXTS = {".csv", ".json", ".txt", ".tdb", ".dat", ".yaml", ".yml", ".exp", ".pop", ".dop", ".tsv", ".md"}
@@ -560,7 +561,7 @@ def provenance_for(tb, file: str, rec: Optional[Recorder] = None) -> Optional[Di
 
 # --------------------------------------------------------------------------- export
 HELPERS = r'''
-import hashlib, json, os, sys
+import csv, hashlib, io, json, math, os, re, sys
 from pathlib import Path
 
 
@@ -579,6 +580,67 @@ def _png_dims(path):
 
 
 TEXT_EXTS = {".csv", ".json", ".txt", ".tdb", ".dat", ".yaml", ".yml", ".exp", ".pop", ".dop", ".tsv", ".md"}
+OUTPUT_ARG_RE = re.compile(__OUTPUT_ARG_PATTERN__, re.I)   # argument names that are output targets
+RTOL, ATOL = 1e-6, 1e-9                                        # numeric tolerance of the output comparison
+_NUM = re.compile(r"[-+]?(?:\d+\.?\d*|\.\d+)(?:[eE][-+]?\d+)?|nan|inf", re.I)
+_TIMING = [re.compile(r"\d{4}-\d{2}-\d{2}[T ]\d{2}:\d{2}:\d{2}(?:\.\d+)?(?:Z|[+-]\d{2}:?\d{2})?"),
+           re.compile(r"\b\d+(?:\.\d+)?\s*(?:s|sec|secs|seconds|ms|min)\b")]
+_TIMING_KEY = re.compile(r"(^|_)(seconds|secs|time|elapsed|duration|timestamp|started|finished|created|date)($|_)",
+                         re.I)
+
+
+def _num_close(a, b):
+    try:
+        x, y = float(a), float(b)
+    except ValueError:
+        return a == b
+    if math.isnan(x) or math.isnan(y):
+        return math.isnan(x) and math.isnan(y)
+    return math.isclose(x, y, rel_tol=RTOL, abs_tol=ATOL)
+
+
+def _text_close(a, b):
+    """Same text up to timing (durations, timestamps) and numbers within RTOL/ATOL."""
+    for rx in _TIMING:
+        a, b = rx.sub("<time>", a), rx.sub("<time>", b)
+    na, nb = _NUM.findall(a), _NUM.findall(b)
+    return _NUM.sub("#", a) == _NUM.sub("#", b) and len(na) == len(nb) and all(map(_num_close, na, nb))
+
+
+def _json_close(a, b, key=""):
+    if key and _TIMING_KEY.search(str(key)):
+        return True
+    if isinstance(a, dict) and isinstance(b, dict):
+        return a.keys() == b.keys() and all(_json_close(a[k], b[k], k) for k in a)
+    if isinstance(a, list) and isinstance(b, list):
+        return len(a) == len(b) and all(_json_close(x, y, key) for x, y in zip(a, b))
+    if isinstance(a, bool) or isinstance(b, bool):
+        return a == b
+    if isinstance(a, (int, float)) and isinstance(b, (int, float)):
+        return _num_close(a, b)
+    if isinstance(a, str) and isinstance(b, str):
+        return _text_close(a, b)
+    return a == b
+
+
+def _equivalent(orig, new):
+    """Do two text outputs agree within the numeric tolerance (timing text ignored)?"""
+    try:
+        a, b = Path(orig).read_text(errors="replace"), Path(new).read_text(errors="replace")
+    except OSError:
+        return False
+    if Path(new).suffix.lower() == ".json":
+        try:
+            return _json_close(json.loads(a), json.loads(b))
+        except ValueError:
+            pass
+    if Path(new).suffix.lower() in (".csv", ".tsv"):
+        dl = "\t" if Path(new).suffix.lower() == ".tsv" else ","
+        ra, rb = list(csv.reader(io.StringIO(a), delimiter=dl)), list(csv.reader(io.StringIO(b), delimiter=dl))
+        return len(ra) == len(rb) and all(len(x) == len(y) and all(_num_close(p, q) or _text_close(p, q)
+                                                                   for p, q in zip(x, y)) for x, y in zip(ra, rb))
+    la, lb = a.splitlines(), b.splitlines()
+    return len(la) == len(lb) and all(_text_close(x, y) for x, y in zip(la, lb))
 
 
 class Replay:
@@ -603,6 +665,8 @@ class Replay:
         self.tb = ToolBox(str(self.workdir), str(output_dir), _ReplayUI(),
                           python_tool="auto" if run_python else "off", interactive=False)
         self.problems, self.notes = [], []
+        self.redirects = {}          # output targets outside the output dir -> their place in the replay dir
+        self._hashes = {}
         print(f"replaying session {SESSION['session']} in {self.workdir} -> {self.tb.out}")
         self.check_inputs()
 
@@ -613,20 +677,64 @@ class Replay:
             p = self.workdir / rel
             if not p.exists():
                 print(f"WARNING: input {rel} is missing")
-            elif info.get("sha256") and _sha256(p) != info["sha256"]:
+            elif info.get("sha256") and self.sha(p) != info["sha256"]:
                 print(f"WARNING: input {rel} changed since the session (sha256 differs)")
 
-    def remap(self, obj):
-        """Paths into the original output dir -> the replay output dir."""
+    def sha(self, p):
+        st = os.stat(p)
+        k = (str(p), st.st_mtime_ns, st.st_size)
+        if k not in self._hashes:
+            self._hashes[k] = _sha256(p)
+        return self._hashes[k]
+
+    def check_step_inputs(self, i):
+        """The input files as step i used them in the session (a file edited during the session has a different
+        hash in different steps): a changed or missing input is listed in the final problems."""
+        for rel, sha in STEP_INPUTS.get(str(i), {}).items():
+            p = self.workdir / rel
+            if not p.exists():
+                self.problems.append(f"step {i}: input {rel} is missing")
+            elif self.sha(p) != sha:
+                self.problems.append(f"step {i}: input {rel} is not the version this step used in the session "
+                                     f"(sha256 {sha[:12]}..., now {self.sha(p)[:12]}...) - results can differ")
+                print(f"    WARNING: input {rel} differs from the version step {i} used")
+
+    def redirect(self, s):
+        """An output target outside the replay output dir (absolute, '..' or another folder of the workdir) ->
+        the same name inside it, so a replay never overwrites files outside its output dir."""
+        if not s.strip() or len(Path(s).parts) < 2 and not os.path.isabs(s):
+            return s                            # a bare name: the tools put it in the output dir anyway
+        full = Path(os.path.expanduser(s))
+        full = Path(os.path.abspath(full if full.is_absolute() else self.workdir / full))
+        out = Path(os.path.abspath(self.tb.out))
+        if full == out or out in full.parents:
+            return s
+        try:
+            rel = full.relative_to(self.workdir)
+        except ValueError:
+            rel = Path("_outside") / full.relative_to(full.anchor)
+        new = str(out / rel)
+        self.redirects[s] = new
+        print(f"    output {s} -> {new}")
+        return new
+
+    def remap(self, obj, key=""):
+        """Paths into the original output dir -> the replay output dir; output targets elsewhere (absolute or '..'
+        paths) -> inside the replay output dir, and later references to them follow."""
         if isinstance(obj, dict):
-            return {k: self.remap(v) for k, v in obj.items()}
+            return {k: self.remap(v, k) for k, v in obj.items()}
         if isinstance(obj, list):
-            return [self.remap(v) for v in obj]
+            return [self.remap(v, key) for v in obj]
         if isinstance(obj, str):
             olds = [SESSION["output_dir"]] + ([ORIG_OUT] if self.new_out != ORIG_OUT else [])
             for old in olds:
                 if obj == old or obj.startswith(old.rstrip("/") + "/"):
                     return str(self.tb.out) + obj[len(old.rstrip("/")):]
+            for old, new in sorted(self.redirects.items(), key=lambda kv: -len(kv[0])):
+                if obj == old or (obj.startswith(old) and obj[len(old)] in "/._-"):
+                    return new + obj[len(old):]
+            if key and OUTPUT_ARG_RE.match(str(key)):
+                return self.redirect(obj)
         return obj
 
     def step(self, i, tool, args, expect_ok=True, python=False):
@@ -635,6 +743,7 @@ class Replay:
             return "", []
         if tool not in self.tb.tools:
             raise RuntimeError(f"step {i}: tool {tool!r} is not available in this installation")
+        self.check_step_inputs(i)
         text, images, err = self.tb.call(tool, self.remap(args))
         print(f"[{i}] {tool}: {'FAILED' if err else 'ok'}")
         print("    " + text[:1500].replace("\n", "\n    "))
@@ -653,10 +762,19 @@ class Replay:
                 print(f"    MISSING  {rel}")
                 continue
             if p.suffix.lower() in TEXT_EXTS and info.get("sha256"):
-                same = _sha256(p) == info["sha256"]
-                print(f"    {'identical' if same else 'DIFFERS  '} {rel}")
-                if not same:
-                    self.problems.append(f"step {i}: {rel} differs from the original")
+                if _sha256(p) == info["sha256"]:
+                    print(f"    identical {rel}")
+                    continue
+                orig = Path(SESSION["output_dir"]) / rel     # the session's file, if still the one step i wrote
+                if orig.exists() and orig.resolve() != p.resolve() and _sha256(orig) == info["sha256"]:
+                    if _equivalent(orig, p):
+                        print(f"    equivalent {rel} (numbers within rtol {RTOL:g}; timing text ignored)")
+                        continue
+                    why = "differs from the original"
+                else:
+                    why = "differs from the original (the original is gone, so only its hash could be compared)"
+                print(f"    DIFFERS   {rel}")
+                self.problems.append(f"step {i}: {rel} {why}")
             elif p.suffix.lower() == ".png" and info.get("png"):
                 dims = _png_dims(p)
                 print(f"    {'same size' if dims == info['png'] else 'SIZE DIFF'} {rel} {dims}")
@@ -673,6 +791,7 @@ class Replay:
             raise SystemExit(1)
 '''
 
+HELPERS = HELPERS.replace("__OUTPUT_ARG_PATTERN__", repr(OUTPUT_ARG_PATTERN))
 
 def pretty_json(obj: Any, width: int = 88, level: int = 0) -> str:
     """Indented JSON that keeps short lists/objects on one line."""
@@ -747,11 +866,22 @@ def _inputs_and_expected(header, plan) -> Tuple[Dict[str, Any], Dict[str, Any]]:
     return inputs, {k: v for k, v in expected.items() if v}
 
 
-def _session_consts(header, inputs, expected) -> str:
+def _step_inputs(plan) -> Dict[str, Dict[str, str]]:
+    """step -> {input file: sha256 as that step read it} (files produced in the session are recreated instead)."""
+    out = {}
+    for c in plan:
+        d = {k: v["sha256"] for k, v in (c.get("inputs") or {}).items() if v.get("sha256") and not v.get("generated")}
+        if d:
+            out[str(c["index"])] = d
+    return out
+
+
+def _session_consts(header, inputs, expected, step_inputs=None) -> str:
     sess = {k: header.get(k) for k in ("session", "started", "workdir", "output_dir", "output_dir_rel",
                                        "python_tool", "python", "platform", "versions", "calphad_tools_path")}
     return (f"SESSION = {_pyjson(sess)}\n"
             f"INPUTS = {_pyjson(inputs)}\n"
+            f"STEP_INPUTS = {_pyjson(step_inputs or {})}   # step -> input file -> sha256 as that step read it\n"
             f"EXPECTED = {_pyjson(expected)}   # step -> output file (relative to the output dir) -> original hash\n"
             f"ORIG_OUT = SESSION['output_dir_rel']\n")
 
@@ -792,8 +922,10 @@ def build_script(header, plan, skipped, script_path: Path) -> str:
                        + "\n".join("    " + ln if ln else "" for ln in _step_call(c, inline_code=False).splitlines())
                        for c in plan) or "    pass"
     env_lines = "\n".join(f"#   {k:<14} {v}" for k, v in (header.get("versions") or {}).items())
+    changed = {k for d in _step_inputs(plan).values() for k, sha in d.items() if sha != inputs[k].get("sha256")}
     in_lines = "\n".join(f"#   {k}  sha256={(v.get('sha256') or '?')[:16]}…  {v.get('size')} B"
                          + ("  (generated in session)" if v.get("generated") else "")
+                         + ("  (EDITED during the session: later steps read another version)" if k in changed else "")
                          for k, v in inputs.items()) or "#   (none)"
     return f'''#!/usr/bin/env python
 """Replay of calphad_tools agent session {header.get("session")} (started {header.get("started")}).
@@ -816,7 +948,7 @@ Generated by calphad_tools.provenance.export_session on {_now_iso()}.
 # Original python_tool setting: {header.get("python_tool")!r}
 {HELPERS}
 
-{_session_consts(header, inputs, expected)}DEFAULT_WORKDIR = {wd_rel!r}     # relative to this script
+{_session_consts(header, inputs, expected, _step_inputs(plan))}DEFAULT_WORKDIR = {wd_rel!r}     # relative to this script
 
 {"".join(_code_const(c) + chr(10) for c in plan if c["tool"] == "run_python")}
 
@@ -872,7 +1004,7 @@ def build_notebook(header, plan, skipped, nb_path: Path) -> Dict[str, Any]:
                    f"OUTPUT_DIR = {orig_out + '_replay'!r}   # relative to WORKDIR\n"
                    "RUN_PYTHON = False   # set True to also run the recorded arbitrary-Python steps\n"
                    "STRICT = False"),
-             _code(HELPERS.strip() + "\n\n" + _session_consts(header, inputs, expected) +
+             _code(HELPERS.strip() + "\n\n" + _session_consts(header, inputs, expected, _step_inputs(plan)) +
                    "\n\ndef _show(images):\n    try:\n        from IPython.display import Image, display\n"
                    "    except ImportError:\n        return\n    for im in images:\n"
                    "        if str(im).lower().endswith(('.png', '.jpg', '.jpeg')):\n"
