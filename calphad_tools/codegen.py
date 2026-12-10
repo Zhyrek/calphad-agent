@@ -563,8 +563,13 @@ def _gen_calculate_equilibrium(args, ctx: Ctx) -> str:
         name = ("v.T" if key == pv.T else "v.P" if key == pv.P else "v.N" if key == pv.N
                 else f"v.X({key.species.name!r})")
         conds.append(f"{name}: {Ctx.py(val)}")
+    from .diagrams import rejected_phases
+    from .phase_regions import disordered_name_source
+    rej = [] if args.get("phases") else rejected_phases(get_db(ctx.tb._find_tdb(args["tdb"])))
     phases = (Ctx.py([p.upper() for p in args["phases"]]) if args.get("phases")
-              else f"sorted(filter_phases(db, unpack_species(db, comps)))")
+              else f"sorted(filter_phases(db, unpack_species(db, comps)))" + (
+                  f"\nphases = [p for p in phases if p not in {Ctx.py(rej)}] or phases  # the TDB's REJECT_PHASE"
+                  if rej else ""))
     note = "".join(f"# {n}\n" for n in notes)
     ctx.need("import re", "from pycalphad import Model")
     return (f"db = Database(str({ctx.tdb(args['tdb'])}))\n"
@@ -572,7 +577,7 @@ def _gen_calculate_equilibrium(args, ctx: Ctx) -> str:
             f"phases = {phases}\n"
             f"{note}conds = {{{', '.join(conds)}}}\n"
             "eq = equilibrium(db, comps, phases, conds)\n\n"
-            + DISORDERED_NAME_CODE +
+            + disordered_name_source() + DISORDERED_NAME_CODE +
             "# stable phases, their fractions and compositions, and the chemical potentials at every point\n"
             "phase, npf, x, y = eq.Phase.values, eq.NP.values, eq.X.values, eq.Y.values\n"
             "for idx in np.ndindex(*phase.shape[:-1]):\n"
@@ -597,9 +602,7 @@ def shown_name(name, y, tol=1e-4):
     n_sub = len(ph.sublattices) - (len(db.phases[dis].sublattices) - 1)
     if n_sub < 2:
         return name
-    m = re.fullmatch(r"([A-Z]\\d+)_([A-Z]+)", dis)        # A1_FCC -> FCC_A1 if that phase exists too
-    if m and f"{m.group(2)}_{m.group(1)}" in db.phases:
-        dis = f"{m.group(2)}_{m.group(1)}"
+    dis = disordered_name(db, dis, phases)        # A1_FCC -> FCC_A1 if that phase exists (and is described alike)
     idx = {(int(s.sublattice_index), str(s.species.name)): j
            for j, s in enumerate(Model(db, comps, name).site_fractions)}
     for sp in {sp for (s, sp) in idx if s < n_sub}:

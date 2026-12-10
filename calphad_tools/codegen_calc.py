@@ -97,9 +97,8 @@ def _disordered_names(db, phases, rename: bool = True) -> Dict[str, tuple]:
         n_sub = len(db.phases[name].sublattices) - (len(db.phases[dis].sublattices) - 1)
         if n_sub < 2:
             continue
-        m = re.fullmatch(r"([A-Z]\d+)_([A-Z]+)", dis)
-        if m and f"{m.group(2)}_{m.group(1)}" in db.phases:
-            dis = f"{m.group(2)}_{m.group(1)}"
+        from .phase_regions import disordered_name
+        dis = disordered_name(db, dis, phases)
         out[name] = (dis, n_sub)
     return out
 
@@ -563,7 +562,8 @@ def _gen_map_phase_diagram(args, ctx: Ctx) -> str:
                                              system, shaded, db=db, ph=ph, P=P, xr=xr, step=step, masses=masses,
                                              check=check, label_regions=bool(label_regions)) + _summary_code(
             ctx, a, "isopleth", els, png, system, cu, shaded, check, checked, bool(dis), bool(label_regions),
-            axis_el=axis_el, balance=[e for e in els if e != axis_el and e not in fixed][0], regions=regions)
+            axis_el=axis_el, balance=[e for e in els if e != axis_el and e not in fixed][0], regions=regions,
+            rejected=list(getattr(ph, "rejected", None) or []))
 
     # ---- binary / ternary (tie-line strategies)
     weight_cols = ('\n            row.update({f"W({e})": w for e, w in to_weight(X).items()})'
@@ -652,7 +652,8 @@ def _gen_map_phase_diagram(args, ctx: Ctx) -> str:
     tail = "\n".join(ax_code) + "\n" + legend + f"ax.set_title({title!r}, fontsize=11)\n" + labels + (
         f"fig.savefig(OUT / {png_name!r}, dpi=150, bbox_inches='tight')\n") + _vector_saves(ctx, png, fmts)
     return head + units + body + "\n" + tail + _summary_code(ctx, a, kind, els, png, system, cu, shaded, check,
-                                                              checked, bool(dis), bool(label_regions))
+                                                              checked, bool(dis), bool(label_regions),
+                                                              rejected=list(getattr(ph, "rejected", None) or []))
 
 
 _REGION_SUMMARY = '''
@@ -688,7 +689,7 @@ _ISO_REGION_SUMMARY = '''
 
 def _summary_code(ctx: Ctx, a: Dict, kind: str, els, png: str, system: str, cu: str, shaded: bool, check: str,
                   checked: bool, renames: bool, labelled: bool, axis_el: Optional[str] = None,
-                  balance: Optional[str] = None, regions: bool = False) -> str:
+                  balance: Optional[str] = None, regions: bool = False, rejected=()) -> str:
     """Code writing the summary JSON map_phase_diagram writes next to the PNG (same keys; times, paths and the
     hash seed are this run's)."""
     from . import mapping_check as mc
@@ -755,6 +756,7 @@ def _summary_code(ctx: Ctx, a: Dict, kind: str, els, png: str, system: str, cu: 
             "invariants": <<invs>>,<<cong>>
             "files": <<files>>,
             "renamed_when_disordered": <<renamed>>, "style": <<style>>,
+            "rejected_by_default": <<rejected>>,   # left out: the TDB's DEFAULT_COMMAND REJECT_PHASE
             "hash_seed": "0" if sys.flags.hash_randomization == 0 else (os.environ.get("PYTHONHASHSEED")
                                                                          or "random"),<<preg>>
             "orientation": <<orient>>,
@@ -764,6 +766,7 @@ def _summary_code(ctx: Ctx, a: Dict, kind: str, els, png: str, system: str, cu: 
                    cong=('\n    "congruent_points": congruent_points(lines, elements, is_liquid),'
                          if kind == "binary" else ""),
                    renamed="dict(RENAMED)" if renames else "{}", style=repr("shaded" if shaded else "color"),
+                   rejected=Ctx.py(list(rejected)),
                    orient=Ctx.py(orient), preg=("\n    \"phase_regions\": " + ('iso["summary"],' if regions else "[],"))
                    if kind == "isopleth" else ""))
     if labelled:
@@ -2960,7 +2963,7 @@ def _overview_cells(ctx: Ctx, kind: str, a: Dict, tasks, grids, pptx: str, title
             ctx.need("from pycalphad.mapping import BinaryStrategy, plot_binary",
                      "from matplotlib.collections import LineCollection")
             A, B = kw["elements"]
-            ph = diagrams.phases_for(db, [A, B], exclude=kw.get("exclude_phases"))
+            ph = diagrams.phases_for(db, [A, B], exclude=kw.get("exclude_phases"), reject=True)
             tlo, thi = float(kw["tmin_c"]) + KELVIN, float(kw["tmax_c"]) + KELVIN
             note = "" if diagrams.has_interaction(db, [A, B]) else "  (no binary parameters in TDB)"
             cells.append((t["name"], _T(_COLOR_BINARY, a=repr(A), b=repr(B), ph=Ctx.py(ph, 9), xs=_num(kw["x_step"]),
@@ -2972,7 +2975,7 @@ def _overview_cells(ctx: Ctx, kind: str, a: Dict, tasks, grids, pptx: str, title
             ctx.need("from pycalphad.mapping import TernaryStrategy, plot_ternary",
                      "from pycalphad.plot import triangular  # registers the 'triangular' projection")
             els = list(kw["elements"])
-            ph = diagrams.phases_for(db, els, exclude=kw.get("exclude_phases"))
+            ph = diagrams.phases_for(db, els, exclude=kw.get("exclude_phases"), reject=True)
             TK = float(kw["temperature"]) + (KELVIN if str(kw.get("units", "C")).upper() == "C" else 0.0)
             cells.append((t["name"], _T(_COLOR_TERNARY, abc=Ctx.py(tuple(els)), ph=Ctx.py(ph, 9), TK=_num(TK),
                                         Tc=f"{TK - KELVIN:.0f}", step=_num(kw["step"]), mode=mode,
@@ -3555,13 +3558,15 @@ def _gen_write_database(args, ctx: Ctx) -> str:
     out = _outp(ctx.tb, args["output_tdb"], f"{Path(t).stem}_subset.tdb")
     name = ctx.out_name(out, "database.tdb")
     ctx.need("from pycalphad import Database")
-    return _load_db_code(ctx, args["tdb"]) + _T('''
-        # rewrite with pycalphad's TDB writer (comments are not kept)
+    from .codegen_formats import dialect_helpers
+    return dialect_helpers(ctx) + _load_db_code(ctx, args["tdb"]) + _T('''
+        # rewrite with pycalphad's TDB writer (comments are not kept, except the header: carry_over)
         db.to_file(str(OUT / <<name>>), fmt="tdb", if_exists="overwrite", groupby=<<groupby>>,
                    if_incompatible=<<incompat>>)
+        print(carry_over(<<src>>, str(OUT / <<name>>)))   # DEFAULT_COMMAND REJECT_PHASE, header comments
         back = Database(str(OUT / <<name>>))   # reload check
         print(len(back.phases), "phases,", len(back._parameters), "parameters,", len(back.symbols), "functions")
-        ''', name=repr(name), groupby=repr(args.get("groupby") or "subsystem"),
+        ''', name=repr(name), src=f"str({ctx.tdb(args['tdb'])})", groupby=repr(args.get("groupby") or "subsystem"),
                                                  incompat=repr("fix" if args.get("fix_incompatible", True) else "warn"))
 
 

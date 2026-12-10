@@ -137,21 +137,46 @@ def _check_elements(db, elements: Sequence[str]) -> List[str]:
     return els
 
 
+class _Phases(list):
+    """The phases of a calculation; ``rejected``: the ones left out because the TDB rejects them by default."""
+    rejected: List[str] = []
+
+
 def _select_phases(db, els: Sequence[str], phases=None, exclude_phases=None) -> List[str]:
-    from .diagrams import phases_for
+    """Explicit ``phases`` (any phase of the subsystem), else every phase of the subsystem except those the TDB
+    rejects by default (DEFAULT_COMMAND REJECT_PHASE; pycalphad ignores it) - listed in the result's ``rejected``."""
+    from .diagrams import phases_for, rejected_phases
     avail = phases_for(db, els)
+    rej: List[str] = []
     if phases:
         want = [p.upper() for p in phases]
         bad = [p for p in want if p not in avail]
         if bad:
             raise ValueError(f"phases {bad} not available for {'-'.join(els)}; available: {avail}")
         avail = want
+    else:
+        rset = set(rejected_phases(db))
+        rej = [p for p in avail if p in rset]
+        avail = [p for p in avail if p not in rset]
     if exclude_phases:
         ex = {p.upper() for p in exclude_phases}
         avail = [p for p in avail if p not in ex]
+        rej = [p for p in rej if p not in ex]
     if not avail:
-        raise ValueError("no phases left to calculate")
-    return sorted(avail)
+        raise ValueError("no phases left to calculate" + (f" (the TDB rejects {rej} by default: give `phases` "
+                                                          f"to include them)" if rej else ""))
+    out = _Phases(sorted(avail))
+    out.rejected = rej
+    return out
+
+
+def rejected_note(ph) -> str:
+    """One line for a result: the phases left out because the TDB rejects them by default ("" if none).  ``ph``:
+    _select_phases' result or the list of rejected phases."""
+    rej = list(ph.rejected if isinstance(ph, _Phases) else ph or [])
+    return (f"Note: left out {', '.join(rej)}: the TDB rejects {'it' if len(rej) == 1 else 'them'} by default "
+            f"(DEFAULT_COMMAND REJECT_PHASE, as Thermo-Calc does); give `phases` to include "
+            f"{'it' if len(rej) == 1 else 'them'}") if rej else ""
 
 
 def _write_csv(path: str, rows: List[Dict], columns: Optional[List[str]] = None) -> str:
@@ -217,9 +242,8 @@ class _Labeler:
             n_sub = len(db.phases[name].sublattices) - (len(db.phases[dis].sublattices) - 1)
             if n_sub < 2:
                 continue
-            m = re.fullmatch(r"([A-Z]\d+)_([A-Z]+)", dis)  # A1_FCC -> FCC_A1 if that phase also exists
-            if m and f"{m.group(2)}_{m.group(1)}" in db.phases:
-                dis = f"{m.group(2)}_{m.group(1)}"
+            from .phase_regions import disordered_name           # A1_FCC -> FCC_A1 if that phase exists (and, when
+            dis = disordered_name(db, dis, models)          # calculated too, is described alike)
             idx = {}
             for j, y in enumerate(mod.site_fractions):
                 idx[(int(y.sublattice_index), str(y.species.name))] = j
@@ -723,6 +747,7 @@ def map_phase_diagram(tdb: str, elements: Sequence[str], out_png: str, *, tmin: 
         **({"congruent_points": _congruent_points(res["lines"], els, lambda p: _is_liquid(db, p))}
            if kind == "binary" and not mu_el else {}),
         "renamed_when_disordered": dict(lab.renamed), "style": style,
+        "rejected_by_default": list(getattr(ph, "rejected", None) or []),
         "hash_seed": hashseed_current(),    # PYTHONHASHSEED of the mapping (which lines get traced depends on it)
     }
     if kind == "isopleth":
@@ -1199,6 +1224,8 @@ def _map_text(summary: Dict, U: _Units) -> str:
     if summary.get("renamed_when_disordered"):
         out.append("Note: disordered states of ordered phases are reported as " + ", ".join(
             f"{k}->{val}" for k, val in summary["renamed_when_disordered"].items()) + " (rename_disordered=false to keep)")
+    if summary.get("rejected_by_default"):
+        out.append(rejected_note(summary["rejected_by_default"]))
     out.append("Phase regions / ZPF lines:")
     for r in summary["regions"][:40]:
         name = r.get("region") or f"ZPF line of {r.get('zero_phase_line')}"
@@ -1418,6 +1445,8 @@ def step_map(tdb: str, elements: Sequence[str], vary: str, start: float, stop: f
                      + ("the step result is the stable equilibrium at every checked point" if not check["bad_ranges"]
                         else "PROBLEMS FOUND"))
         lines += check["lines"]
+    if rejected_note(ph):
+        lines.append(rejected_note(ph))
     return {"png": out_png, "csv": csv_path, "regions": regions, "transitions": transitions,
             "phases": phases_seen, "columns": cols, "mapping": run, "check": check, "text": "\n".join(lines)}
 
@@ -1624,6 +1653,8 @@ def scheil_solidification(tdb: str, elements: Sequence[str], composition: Dict[s
             f"{n}, so its amounts were merged into {n}" for o, n in merged_notes.items())
             + ". To avoid the duplicate description, exclude_phases=" + str(sorted({_ordered_of(o) for o in merged_notes
                                                                               if _ordered_of(o)})))
+    if rejected_note(ph):
+        txt.append(rejected_note(ph))
     return {"files": files, "scheil": s_sum, "equilibrium": e_sum, "liquid_phase": liq, "start_T_K": T0,
             "text": "\n".join(txt)}
 
@@ -1670,6 +1701,7 @@ def subset_database(db, elements: Optional[Sequence[str]] = None, phases: Option
         np_.constituents = cons
         new_phases[name] = np_
     # order/disorder partners must both be present
+    warns: List[str] = []
     for name in list(new_phases):
         h = new_phases[name].model_hints
         o, d = h.get("ordered_phase"), h.get("disordered_phase")
@@ -1688,8 +1720,18 @@ def subset_database(db, elements: Optional[Sequence[str]] = None, phases: Option
                 del new_phases[name]
                 dropped[name] = f"its disordered part {d} is unavailable"
             elif d == name and o not in new_phases:
+                # the disordered part of an ordered phase left out: a part the TDB rejects by default (A1_FCC of
+                # L12_FCC, next to a separate FCC_A1) goes too unless asked for by name; a real phase of its own
+                # (FCC_A1 as the disordered part of L12_FCC) stays, without the ordered phase
+                from .diagrams import rejected_phases
+                if name in rejected_phases(db) and not (want and name in want):
+                    del new_phases[name]
+                    dropped[name] = f"disordered part of {o}, which is left out (the TDB rejects {name} by default)"
+                    continue
                 h.pop("ordered_phase", None)
                 h.pop("disordered_phase", None)
+                warns.append(f"{name} (the disordered part of {o}) is written as a phase of its own, without {o}"
+                             + (f"; the TDB rejects it by default" if name in rejected_phases(db) else ""))
 
     def sp_ok(s):
         return s.name in keep_names or s.name == "*"
@@ -1727,7 +1769,7 @@ def subset_database(db, elements: Optional[Sequence[str]] = None, phases: Option
         new._parameters.insert_multiple(params)
     info = {"elements": sorted(keep_el - {"VA", "/-"}), "phases": sorted(new_phases), "dropped_phases": dropped,
             "parameters": len(params), "parameters_original": len(db._parameters),
-            "functions": len(new.symbols), "functions_original": len(db.symbols)}
+            "functions": len(new.symbols), "functions_original": len(db.symbols), "warnings": warns}
     return new, info
 
 
@@ -1771,14 +1813,17 @@ def write_database(tdb: str, out_path: str, *, elements=None, phases=None, exclu
                          "phases": sorted(db.phases), "dropped_phases": {}, "parameters": len(db._parameters),
                          "parameters_original": len(db._parameters), "functions": len(db.symbols),
                          "functions_original": len(db.symbols)}
+    from .dbformats import carry_over
     if dialect:     # thermocalc / opencalphad / pycalphad rules, consistent renames, verified (dbformats)
         from .dbformats import export_verified
         info.update(export_verified(db, new, out_path, dialect, groupby), writer_warnings=[])
+        info["carried_over"] = carry_over(tdb, out_path, info.get("renames"))
         return info
     with warnings.catch_warnings(record=True) as wlist:
         warnings.simplefilter("always")
         new.to_file(out_path, fmt="tdb", if_exists="overwrite", groupby=groupby,
                     if_incompatible="fix" if fix_incompatible else "warn")
+    info["carried_over"] = carry_over(tdb, out_path)       # REJECT_PHASE and header comments the writer drops
     wmsgs = sorted({str(w.message)[:300] for w in wlist})
     with warnings.catch_warnings():
         warnings.simplefilter("ignore")
@@ -2038,7 +2083,10 @@ def register(tb) -> None:  # noqa: C901 - flat list of tool definitions
              "tielines": {"type": "integer", "description": "draw every n-th tie-line (default 3; 0 = none)"},
              "label_nodes": {**B, "description": "mark phase compositions of invariants"},
              "xlim": NUMS2, "ylim": {**NUMS2, "description": "plot limits in display units"},
-             "phases": STRS, "exclude_phases": STRS, "phase_colors": COLORS, "title": S,
+             "phases": {**STRS, "description": "default: every phase of the subsystem except those the TDB rejects "
+                                               "by DEFAULT_COMMAND REJECT_PHASE (listed in the reply); give them "
+                                               "here to include them"},
+             "exclude_phases": STRS, "phase_colors": COLORS, "title": S,
              "rename_disordered": {**B, "description": "report ordered phases that are disordered under the "
                                                        "disordered-part name, e.g. B2_BCC->A2_BCC (default true)"},
              "pressure": {**N, "description": "Pa, default 101325"},
@@ -2158,7 +2206,9 @@ def register(tb) -> None:  # noqa: C901 - flat list of tool definitions
             "restricting elements and/or phases (unused functions and parameters are dropped; order/disorder "
             "partners kept). The file is reloaded and every phase's Gibbs energy is checked against the source. "
             "dialect thermocalc|opencalphad|pycalphad enforces that program's limits (name lengths, line length, "
-            "type codes, ...) with readable, listed renames. Note: comments are not preserved.",
+            "type codes, ...) with readable, listed renames. Note: comments are not preserved (except the source's "
+            "header comments; DEFAULT_COMMAND REJECT_PHASE is kept). Excluding an ordered phase also drops its "
+            "disordered part when the TDB rejects that part by default.",
             {"tdb": S, "output_tdb": S, "elements": STRS, "phases": STRS, "exclude_phases": STRS,
              "groupby": {"type": "string", "enum": ["subsystem", "phase"]},
              "dialect": {"type": "string", "enum": ["thermocalc", "opencalphad", "pycalphad"]},
@@ -2192,6 +2242,9 @@ def register(tb) -> None:  # noqa: C901 - flat list of tool definitions
             txt.append(f"{dialect} limits: " + ("all met" if not v else f"{len(v)} problem(s): " + "; ".join(v[:5])))
             if r.get("syntax_findings"):
                 txt.append("TDB syntax check: " + " | ".join(x[:150] for x in r["syntax_findings"][:4]))
+        from .dbformats import carry_over_text
+        txt += carry_over_text(r.get("carried_over") or {})
+        txt += [f"WARNING: {w}" for w in r.get("warnings", [])]
         if r["writer_warnings"]:
             ww = r["writer_warnings"]
             txt.append(f"writer warnings ({len(ww)}; harmless if the GM check is ~0): " + " | ".join(

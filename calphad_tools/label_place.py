@@ -1388,8 +1388,9 @@ def _single_phase_items(ax, kind, R, edges, report, check, liquids, regions, gri
         ok = check(key, probe, contains=True)
         if ok is False:
             continue
-        if sk is not None:                              # each region on its own (a second field of a phase too)
-            report["skipped"].remove(sk)
+        if sk is not None:                              # each region on its own (a second field of a phase too);
+            sks = report["skipped"]                     # by identity: entries hold arrays, == on them is ambiguous
+            del sks[next(i for i, x in enumerate(sks) if x is sk)]
         taken = taken | {key}
         if low is not None:
             below.append({"key": key, "s": s, "end": low, "terminal": terminal, "ok": ok, "kind": "region",

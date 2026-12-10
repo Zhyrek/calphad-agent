@@ -125,7 +125,8 @@ def _read(path: str):
         warnings.simplefilter("ignore")
         db = Database(path)
     _TIMES["parse_s"] += time.perf_counter() - t0
-    return db
+    from .diagrams import mark_rejected        # DEFAULT_COMMAND REJECT_PHASE, which pycalphad ignores
+    return mark_rejected(db, path)
 
 
 def get_db(path: str, fresh: bool = False):

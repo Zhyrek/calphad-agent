@@ -15,6 +15,7 @@ from typing import Dict
 
 from .codegen import Ctx, generator
 from .codegen_calc import mapping_check_helpers
+from .phase_regions import disordered_name_source
 
 APPLY = '''
 def apply_edits(text, pairs):
@@ -24,6 +25,14 @@ def apply_edits(text, pairs):
         text = text.replace(old, new)
     return text
 '''
+
+def _rejected_code(ctx, args) -> str:
+    """REJECTED = the phases the TDB rejects by default (DEFAULT_COMMAND REJECT_PHASE), left out as the tool does."""
+    from .calc import get_db
+    from .diagrams import rejected_phases
+    rej = rejected_phases(get_db(ctx.tb._find_tdb(args["tdb"])))
+    return f"REJECTED = {rej!r}   # DEFAULT_COMMAND REJECT_PHASE of the TDB: left out, as the tool does\n\n"
+
 
 MAPPING = '''
 def phase_namer(db, strategy):
@@ -39,9 +48,7 @@ def phase_namer(db, strategy):
         n_sub = len(db.phases[name].sublattices) - (len(db.phases[dis].sublattices) - 1)
         if n_sub < 2:
             continue
-        m = re.fullmatch(r"([A-Z]\\d+)_([A-Z]+)", dis)
-        if m and f"{m.group(2)}_{m.group(1)}" in db.phases:
-            dis = f"{m.group(2)}_{m.group(1)}"
+        dis = disordered_name(db, dis, strategy.models)
         idx = {(int(y.sublattice_index), str(y.species.name)): j for j, y in enumerate(mod.site_fractions)}
         info[name] = (dis, n_sub, idx)
 
@@ -69,7 +76,9 @@ def phase_namer(db, strategy):
 def map_diagram(db, els, T, xstep=0.02):
     """Binary T-x map (T = (lo, hi, step) in K) or ternary isotherm (T in K): ZPF lines and invariants."""
     comps = sorted(els) + ["VA"]
-    phases = sorted(filter_phases(db, unpack_species(db, comps)))
+    # the tool's phases: not the ones the TDB rejects by default (REJECTED), nor vacancy-only ones
+    phases = [p for p in sorted(filter_phases(db, unpack_species(db, comps))) if p not in REJECTED
+              and any(set(els) & {str(c) for c in sp.constituents} for subl in db.phases[p].constituents for sp in subl)]
     conds = {v.P: 101325.0, v.N: 1, v.T: T, v.X(els[1]): (0, 1, xstep)}
     if len(els) == 3:
         conds[v.X(els[2])] = (0, 1, xstep)
@@ -247,7 +256,8 @@ def _gen_edit_parameters(args, ctx: Ctx) -> str:
             Tspec = repr(float(c["temperature"]) + off)
         tag = "-".join(els)
         png = ctx.out_name(tb.outp(None, f"whatif_{stem}/compare_{tag}.png"), f"compare_{tag}.png")
-        code.append(mapping_check_helpers(ctx) + MAPPING.lstrip("\n"))
+        code.append(mapping_check_helpers(ctx) + disordered_name_source() + _rejected_code(ctx, args)
+                    + MAPPING.lstrip("\n"))
         code += [f"els = {els!r}",
                  f"m0, m1 = map_diagram(db0, els, {Tspec}), map_diagram(db1, els, {Tspec})",
                  f"OFF = {off!r}   # K -> display unit",
@@ -400,7 +410,8 @@ def _gen_parameter_sensitivity(args, ctx: Ctx) -> str:
             ctx.need("import itertools", "import re", "from pycalphad import variables as v",
                      "from pycalphad.core.utils import filter_phases, unpack_species",
                      "from pycalphad.mapping import BinaryStrategy, TernaryStrategy")
-            code.append(mapping_check_helpers(ctx) + MAPPING.lstrip("\n"))
+            code.append(mapping_check_helpers(ctx) + disordered_name_source() + _rejected_code(ctx, args)
+                    + MAPPING.lstrip("\n"))
             tlo, thi = sorted((float(args["tmin"]) + off, float(args["tmax"]) + off))
             bT = [float(x) + off for x in (args.get("boundary_temperatures") or [])]
             qf += [f"    m = map_diagram(db, {els!r}, ({tlo!r}, {thi!r}, 10.0))"]

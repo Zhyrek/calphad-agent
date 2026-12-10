@@ -137,7 +137,7 @@ def test_write_database_dialects(tb, work, dialect):
                 assert re.search(r"\bN\s*!$", c), c
         assert "TYPE_DEFINITION A GES A_P_D A1_FCC MAGNETIC -3.0 2.80000E-01 !" in text
         assert re.search(r"^PHASE A1_FCC %A 2 ", text, re.M)            # DIS_PART code only on L12_FCC
-        assert text.index("PHASE A1_FCC") < text.index("PHASE L12_FCC")
+        assert re.search(r"^PHASE A1_FCC", text, re.M).start() < re.search(r"^PHASE L12_FCC", text, re.M).start()
         assert "ELEMENT VA VACUUM" in text
     else:
         assert "renamed" not in txt

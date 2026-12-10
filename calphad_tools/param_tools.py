@@ -421,6 +421,12 @@ class TDBText:
                     ok = False
                     break
                 new = new.replace(eo, en)
+            ref_old, ref_new = (c.expr.reference or "").strip(), (pw.reference or "").strip()
+            if ok and ref_new != ref_old:       # a new reference: the token after the last range's "N"
+                pat = (rf"(\bN\s+){re.escape(ref_old)}(?=\s*!\s*$)" if ref_old else r"(\bN)(?=\s*!\s*$)")
+                new, k_ = re.subn(pat, lambda m: m.group(1) + ("" if ref_old else " ") + ref_new, new.rstrip(),
+                                  count=1)
+                ok = k_ == 1 and len(ref_new.split()) == 1
             if ok:
                 lead = self.text[self.text.rfind("\n", 0, c.start) + 1:c.start]
                 lines = (lead + new).split("\n")
@@ -520,6 +526,15 @@ def _user_value(tt: TDBText, c: Cmd, sign: float, T: Sequence[float]) -> np.ndar
     return sign * c.expr.evaluate(np.asarray(T, float), look)
 
 
+def _ref_key(ref, rec: Dict) -> str:
+    """A TDB reference key (one word after the last range's N) from a user's reference text."""
+    s = str(ref or "").strip()
+    key = re.sub(r"[^A-Za-z0-9_.\-]+", "_", s).strip("_")
+    if key != s:
+        rec["notes"].append(f"reference {s!r} written as the key {key} (a TDB reference is one word)")
+    return key
+
+
 def apply_edits(tt: TDBText, edits: Sequence[Dict]) -> List[Dict]:
     """Apply edits to tt (in memory). Returns one record per edit."""
     recs = []
@@ -541,7 +556,7 @@ def apply_edits(tt: TDBText, edits: Sequence[Dict]) -> List[Dict]:
             e = add_to_expr("0", val) if isinstance(val, float) else str(val)
             lo = float(ed.get("tmin", tt.tlims[0]))
             hi = float(ed.get("tmax", tt.tlims[1]))
-            pw = Piecewise([(lo, hi, e)], str(ed.get("reference", "") or ""))
+            pw = Piecewise([(lo, hi, e)], _ref_key(ed.get("reference"), rec))
             if "(" in target:
                 try:
                     tt.find(target)
@@ -585,6 +600,8 @@ def apply_edits(tt: TDBText, edits: Sequence[Dict]) -> List[Dict]:
         val = _value(ed["value"])
         sel = _ranges_sel(c.expr, ed.get("t_range"))
         pw = _apply_to_pw(c.expr, op, val, basis, sign, sel)
+        if ed.get("reference"):             # set / add / scale: the new value's reference, as add_parameter
+            pw.reference = _ref_key(ed["reference"], rec)
         try:
             pw.to_tdb()
             for _, _, e in pw.ranges:
@@ -637,9 +654,9 @@ def apply_pairs(text: str, pairs: Sequence[Tuple[str, str]]) -> str:
     return text
 
 
-def _diff(a: str, b: str, name: str) -> str:
+def _diff(a: str, b: str, name: str, new_name: Optional[str] = None) -> str:
     d = difflib.unified_diff(a.splitlines(), b.splitlines(), fromfile=f"{name} (original)",
-                             tofile=f"{name} (modified)", n=0, lineterm="")
+                             tofile=f"{new_name or name} (modified)", n=0, lineterm="")
     return "\n".join(d)
 
 
@@ -718,6 +735,7 @@ def edit_tdb(tdb: str, edits: Sequence[Dict], out_tdb: str, in_place: bool = Fal
     table = []
     for r in recs:
         row = {"target": r["target"], "op": r["op"], "term": r["term"] or "", "value": r["value"],
+               "sign": r.get("sign", 1.0), "file_name": r.get("file_name", ""),
                "old": r["old"].short(90) if r.get("old") is not None else "(none)",
                "new": r["new"].short(90) if r.get("new") is not None else "(removed)"}
         s = r.get("sign", 1.0)
@@ -735,7 +753,7 @@ def edit_tdb(tdb: str, edits: Sequence[Dict], out_tdb: str, in_place: bool = Fal
     target = tdb if in_place else out_tdb
     if Path(target).resolve() == Path(tdb).resolve() and not in_place:
         raise ValueError("output would overwrite the original; set in_place=true to do that")
-    diff = _diff(orig.text, tt.text, Path(tdb).name)
+    diff = _diff(orig.text, tt.text, Path(tdb).name, Path(target).name)
     # validate with pycalphad before writing
     from pycalphad import Database
     with warnings.catch_warnings():
@@ -2032,9 +2050,13 @@ def edit_text(r: Dict, tb=None, max_diff_lines: int = 60) -> str:
     rel = tb.rel if tb is not None else str
     L = [f"wrote {rel(r['tdb'])} ({len(r['records'])} edit(s))"]
     for row in r["table"]:
-        dv = ", ".join(f"{k[2:]} {v:+.6g}" for k, v in row.items() if k.startswith("d@") and np.isfinite(v))
-        L.append(f"  {row['op']} {row['target']}{'@' + row['term'] if row['term'] else ''}: {row['old']}  ->  "
-                 f"{row['new']}" + (f"   (change at {dv})" if dv else ""))
+        # old / new are shown as written in the file; with a reversed constituent order (odd RK order: the file's
+        # parameter is the negative of the target's) the change is given in the file's convention too
+        s = -1.0 if row.get("sign", 1.0) < 0 else 1.0
+        dv = ", ".join(f"{k[2:]} {s * v:+.6g}" for k, v in row.items() if k.startswith("d@") and np.isfinite(v))
+        L.append(f"  {row['op']} {row['target']}{'@' + row['term'] if row['term'] else ''}: "
+                 + (f"as written ({row['file_name']}, the negative of {row['target']}): " if s < 0 else "")
+                 + f"{row['old']}  ->  {row['new']}" + (f"   (change at {dv})" if dv else ""))
     d = r["diff"].splitlines()
     L.append("diff:\n" + "\n".join(d[:max_diff_lines]) + (f"\n... ({len(d) - max_diff_lines} more lines)"
                                                             if len(d) > max_diff_lines else ""))

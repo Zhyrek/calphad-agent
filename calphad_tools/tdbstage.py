@@ -31,7 +31,7 @@ from typing import Any, Dict, List, Optional, Sequence, Set, Tuple
 
 import numpy as np
 
-from .merge import _build_raw_name, _split_raw_name, plan_merge, render_tdb
+from .merge import _build_raw_name, _native_params, _same_param, _split_raw_name, plan_merge, render_tdb
 from .pwinline import MissingRef, evaluate, inline, scale
 from .tdbparse import (SNAP_RTOL, TDB, Function, Parameter, Piecewise, RatioSnap, fmt_ratio, parse_param_name,
                        parse_tdb, ratios_proportional, scale_piecewise, snap_ratios, wrap_tdb_line)
@@ -726,9 +726,16 @@ def _param_by_raw(db: TDB, raw_name: str) -> Optional[Parameter]:
     return hit
 
 
-def put_parameter(dst: TDB, dst_view: StageView, src_view: StageView, key: str, log: List[str], why: str) -> str:
-    """Set ``dst``'s parameter ``key`` to the source's (replace or add).  Returns 'replaced' | 'added' | reason."""
+def put_parameter(dst: TDB, dst_view: StageView, src_view: StageView, key: str, log: List[str], why: str,
+                  dst_key: Optional[str] = None) -> str:
+    """Set ``dst``'s parameter ``key`` (or ``dst_key``: the same term in another phase) to the source's ``key``
+    (replace or add).  Returns 'replaced' | 'added' | reason."""
     rs = src_view.rows[key]
+    if dst_key is not None and dst_key != key:
+        rs = copy.copy(rs)
+        rs.phase = dst_key[dst_key.index("(") + 1:].split(",", 1)[0].split("&", 1)[0]
+        rs.label = re.sub(r"^(\w+\()[^,&]+", lambda m: m.group(1) + rs.phase, rs.label)
+        key = dst_key
     rd = dst_view.rows.get(key)
     if rd is not None:
         p = _param_by_raw(dst, rd.raw_name)
@@ -806,6 +813,7 @@ def substitute_unaries(B: TDB, VA: StageView, VB: StageView, elements: Sequence[
     out = copy.deepcopy(B)
     log: List[str] = []
     E = {e.upper() for e in elements}
+    twins = stage_disordered_twins(B)
     for k in sorted(VA.rows, key=lambda k: row_sort_key(k, VA.rows[k].ptype)):
         ra = VA.rows[k]
         els = VA.row_elements(k)
@@ -823,7 +831,49 @@ def substitute_unaries(B: TDB, VA: StageView, VB: StageView, elements: Sequence[
         res = put_parameter(out, VB, VA, k, log, "A's value")
         if res not in ("replaced", "added"):
             log.append(f"{ra.label}: not substituted ({res})")
+            continue
+        # the disordered part of an order-disorder pair described like this phase in B (A1_FCC of L12_FCC ~
+        # FCC_A1) gets the same value, else the ordered phase's disordered state keeps B's unary and can take over
+        native = VB.phases[ra.phase].native
+        for d_native in twins.get(native, ()):
+            dc = VB.canon_of(d_native)
+            if dc is None:
+                continue
+            kd = re.sub(r"^(\w+\()[^,&]+", lambda m: m.group(1) + dc, k)
+            rd = VB.rows.get(kd)
+            if rb is not None:
+                if rd is None or rd.segs is None or rb.segs is None or \
+                        not compare_segs(rd.segs, rb.segs, rtol, stage_atol(ra.ptype))[0]:
+                    continue        # B describes its disordered part differently here: kept
+            elif rd is not None:
+                continue
+            put_parameter(out, VB, VA, k, log, f"A's value, as {ra.phase} (disordered part described like "
+                                               f"{ra.phase} in B)", dst_key=kd)
     return out, log
+
+
+def stage_disordered_twins(db: TDB) -> Dict[str, List[str]]:
+    """{phase S: [disordered parts D]} within one file: D is the disordered part of an order-disorder pair (a
+    DIS_PART type definition), S has no order-disorder role, the same site ratios, and every parameter S and D both
+    have is identical (CrNi-06Hal's FCC_A1 and A1_FCC).  The criterion of merge.disordered_twins."""
+    dis = set()
+    for ph in db.phases.values():
+        for td in db.phase_typedefs(ph):
+            m = re.search(r"DIS_P\w*\s+([A-Z0-9_]+)", td.text.upper()) if td.kind == "DIS_PART" else None
+            if m and m.group(1) in db.phases and m.group(1) != ph.name:
+                dis.add(m.group(1))
+    out: Dict[str, List[str]] = {}
+    for d in sorted(dis):
+        b = _native_params(db, d)
+        for s_, ph in db.phases.items():
+            if s_ == d or ph.model_signature() != db.phases[d].model_signature() or \
+                    _order_disorder_related(db, s_):
+                continue
+            a = _native_params(db, s_)
+            shared = set(a) & set(b)
+            if shared and all(_same_param(a[x], b[x]) for x in shared):
+                out.setdefault(s_, []).append(d)
+    return out
 
 
 # =============================================================================================== merges

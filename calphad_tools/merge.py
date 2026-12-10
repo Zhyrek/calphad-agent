@@ -29,6 +29,7 @@ from __future__ import annotations
 
 import copy
 import datetime as _dt
+import itertools
 import json
 import math
 import re
@@ -111,6 +112,9 @@ class MergePlan:
     tentative: List["tent.TentTerm"] = field(default_factory=list)
     tentative_replaced: List["tent.Replacement"] = field(default_factory=list)
     tentative_notes: List[str] = field(default_factory=list)
+    # problems the merge cannot settle by itself (e.g. a disordered part of an order-disorder pair left with a new,
+    # undescribed mixing): reported in the summary and the file header
+    warnings: List[str] = field(default_factory=list)
 
     def renames_of(self, i: int) -> Dict[str, str]:
         """{old: new} for the phases of db ``i`` that a 'rename' decision renamed."""
@@ -136,6 +140,9 @@ class MergePlan:
             lines += [f"  + {t.text()}" for t in self.tentative[:max_items]]
             lines += [f"  - {r.text()}" for r in self.tentative_replaced[:max_items]]
             lines += [f"  ! {x}" for x in self.tentative_notes[:max_items]]
+        if self.warnings:
+            lines.append(f"WARNINGS ({len(self.warnings)}):")
+            lines += [f"  ! {x}" for x in self.warnings[:max_items]]
         pend = self.pending
         lines.append(f"Pending decisions: {len(pend)}")
         groups: Dict[str, List[Conflict]] = {}
@@ -634,6 +641,9 @@ def plan_merge(paths: Sequence[str], decisions: Optional[Dict[str, str]] = None,
             plan.log.append(plan.tentative_replaced[-1].text())
     # parameters that only exist in a non-chosen db for a *group* decision: keep them (they don't conflict)
 
+    # ---- 4a. disordered parts of order-disorder pairs follow their standalone twin -----------
+    _sync_disordered_twins(plan, convert)
+
     # ---- 4b. tentative parameters (calphad_tools.tentative) ---------------
     _tentative_terms(plan, convert, tent_pairs)
 
@@ -687,6 +697,135 @@ def _order_role(name: str, tds: Sequence[TypeDef], phases: Dict) -> Optional[str
             if t.kind == "DIS_PART" and m and m.group(1) == name and other != name:
                 return "disordered"
     return None
+
+
+def _native_params(db: TDB, phase: str) -> Dict[Tuple, Parameter]:
+    """{(ptype, constituents, order, diffusing): parameter} of one phase of a source file (last definition wins)."""
+    return {(p.key.ptype, p.key.constituents, p.key.order, p.key.diffusing): p
+            for p in db.parameters if p.key.phase == phase}
+
+
+def _same_param(a: Parameter, b: Parameter) -> bool:
+    return a.expr.canonical_exprs() == b.expr.canonical_exprs() and a.sign == b.sign
+
+
+def disordered_twins(plan: MergePlan) -> Dict[str, Tuple[str, List[int]]]:
+    """{disordered part D: (standalone twin S, source files showing it)}.
+
+    D is the disordered part of an order-disorder pair through a real DIS_PART type definition of the merged
+    phases (A1_FCC of L12_FCC, A2_BCC of B2_BCC).  Its twin S is a phase with no order-disorder role and the same
+    site ratios that some source file describes identically to D (every parameter both have is equal, e.g.
+    CrNi-06Hal's FCC_A1 and A1_FCC) and no source file describes differently.  Names play no part."""
+    out: Dict[str, Tuple[str, List[int]]] = {}
+    for D, (tbD, tdsD, _) in plan.phases.items():
+        if _order_role(D, tdsD, plan.phases) != "disordered":
+            continue
+        cands: Dict[str, List[int]] = {}
+        for S, (tbS, tdsS, _) in plan.phases.items():
+            if S == D or tbS.model_signature() != tbD.model_signature() or \
+                    _order_role(S, tdsS, plan.phases) is not None:
+                continue
+            ev, bad = [], False
+            for i, db in enumerate(plan.dbs):
+                if S not in db.phases or D not in db.phases:
+                    continue
+                a, b = _native_params(db, S), _native_params(db, D)
+                shared = set(a) & set(b)
+                if not shared:
+                    continue
+                if all(_same_param(a[k], b[k]) for k in shared):
+                    ev.append(i)
+                else:
+                    bad = True
+            if ev and not bad:
+                cands[S] = ev
+        if len(cands) == 1:
+            out[D] = next(iter(cands.items()))
+        elif len(cands) > 1:
+            plan.warnings.append(f"{D} (disordered part of an order-disorder pair) is described like several "
+                                 f"phases ({', '.join(sorted(cands))}); not synchronised with any - check it")
+    return out
+
+
+def _sync_disordered_twins(plan: MergePlan, convert: Dict) -> None:
+    """The disordered part D of an order-disorder pair gets what the merge did to its standalone twin S (see
+    :func:`disordered_twins`): parameters S takes from a file without D (e.g. the Cr-Fe L of FCC_A1 from a Cr-Fe file
+    that has no L12_FCC) are copied to D, and where a decision or priority gave S another file's value while D kept
+    a copy identical to S's in its own file, D follows S.  Without this the ordered phase's disordered state keeps
+    the old description (or ideal mixing) and can take over from S.  A mixing the merge creates in D that no
+    source describes and no twin supplies is reported in plan.warnings."""
+    dbs = plan.dbs
+    twins = disordered_twins(plan)
+    for D, (S, ev) in twins.items():
+        tbD = plan.phases[D][0]
+        ordered = [o for o, (_, otds, _) in plan.phases.items()
+                   if any(t.kind == "DIS_PART" and re.search(rf"DIS_P\w*\s+{re.escape(D)}(?![A-Z0-9_])",
+                                                             t.text.upper()) for t in otds)]
+        why = f"disordered part of {'/'.join(ordered) or '?'}, described like {S} in " + \
+            ", ".join(dbs[i].name for i in ev)
+        copied, followed = [], []
+        for kt, mp in list(plan.params.items()):
+            if kt[1] != S or mp.src < 0 or len(kt[2]) != len(tbD.constituents):
+                continue
+            if any(sp not in tbD.constituents[k] and sp != "*" for k, sl in enumerate(kt[2]) for sp in sl):
+                continue
+            dkt = (kt[0], D) + tuple(kt[2:])
+            ptype, _, diff, subls, order = _split_raw_name(mp.raw_name)
+            raw = _build_raw_name(ptype, D, diff, subls, order)
+            dmp = plan.params.get(dkt)
+            if dmp is None:
+                src = dbs[mp.src]
+                if D in src.phases and len(src.phases[D].constituents) == len(kt[2]) and all(
+                        sp in src.phases[D].constituents[k] or sp == "*"
+                        for k, sl in enumerate(kt[2]) for sp in sl):
+                    continue            # the file of S's value describes D too and left this term out
+                plan.params[dkt] = MergedParam(raw, mp.expr, mp.src, dkt)
+                copied.append(parse_param_name(raw)[0].label())
+                continue
+            if dmp.src < 0 or dmp.src == mp.src or (dmp.expr.canonical_exprs() == mp.expr.canonical_exprs()
+                                                     and dmp.raw_name.replace(D, S, 1) == mp.raw_name):
+                continue
+            j = dmp.src
+            if convert.get((j, S)) != list(range(len(kt[2]))) or convert.get((j, D)) != list(range(len(kt[2]))):
+                continue
+            sj = _native_params(dbs[j], S).get((kt[0], kt[2], kt[3], kt[4]))
+            dj = _native_params(dbs[j], D).get((kt[0], kt[2], kt[3], kt[4]))
+            if sj is None or dj is None or not _same_param(sj, dj):
+                continue                # D differs from S on purpose in its own file: kept
+            plan.params[dkt] = MergedParam(raw, mp.expr, mp.src, dkt)
+            followed.append(f"{parse_param_name(raw)[0].label()} = {dbs[mp.src].name}'s (was {dbs[j].name}'s)")
+        if copied:
+            plan.log.append(f"phase {D} ({why}): {len(copied)} parameter(s) of {S} copied: "
+                            + ", ".join(copied[:12]) + (", ..." if len(copied) > 12 else ""))
+        if followed:
+            plan.log.append(f"phase {D} ({why}): follows {S}'s chosen values: " + "; ".join(followed[:12])
+                            + ("; ..." if len(followed) > 12 else ""))
+    # new mixings in disordered parts no source describes and no twin supplies
+    for D, (tbD, tdsD, _) in plan.phases.items():
+        if _order_role(D, tdsD, plan.phases) != "disordered":
+            continue
+        srcs = []
+        for i, db in enumerate(dbs):
+            idx_map = convert.get((i, D))
+            if idx_map is None or D not in db.phases:
+                continue
+            ps = db.phases[D]
+            srcs.append(tent.Source(db.name, [list(ps.constituents[k]) if k is not None and k < len(ps.constituents)
+                                              else ["VA"] for k in idx_map], set()))
+        desc = tent.described(srcs)
+        have = {tent.pair_of(kt[2]) for kt in plan.params if kt[1] == D and kt[0] == "G"}
+        new = []
+        for k, sl in enumerate(tbD.constituents):
+            els = [x for x in sl if x != "VA"]
+            for a_, b_ in itertools.combinations(sorted(els), 2):
+                pr = (k, frozenset((a_, b_)))
+                if pr not in desc and pr not in have:
+                    new.append(f"{a_}-{b_}" + (f" (sublattice {k + 1})" if len(tbD.constituents) > 1 else ""))
+        if new and D not in twins:      # with a twin, D has whatever the twin has
+            plan.warnings.append(f"{D} (disordered part of an order-disorder pair): new mixing {', '.join(new)} "
+                                 f"is described by no source and no standalone phase is described like {D} in "
+                                 f"the sources - ideal in {D}, so the ordered phase's "
+                                 f"disordered state may take over; add L terms for {D} or reject the ordered phase")
 
 
 def _tentative_terms(plan: MergePlan, convert: Dict, tent_pairs: Dict) -> None:
@@ -785,6 +924,10 @@ def render_tdb(plan: MergePlan, allow_pending: bool = False) -> str:
     if plan.log:
         L.append("$ Automatic resolutions / notes:")
         for x in plan.log:
+            L.append(f"$   {x}"[:200])
+    if plan.warnings:
+        L.append("$ WARNINGS:")
+        for x in plan.warnings:
             L.append(f"$   {x}"[:200])
     if plan.tentative or plan.tentative_replaced or plan.tentative_notes:
         L.append(f"$ Tentative parameters ({tent.settings_text(plan.tentative_settings)}): NOT assessed - reference "
