@@ -126,7 +126,7 @@ def test_calculation_warns_about_temperature_range(tb):
     assert not err and "WARNING" not in text
     text, _, err = call(tb, "calculate_equilibrium", conditions={"T": 6500, "X(CR)": 0.3}, format="json", **kw)
     r = json.loads(text)                                  # JSON output stays JSON
-    assert "T = 6500 K is above 6000 K" in r["notes"][0]
+    assert any("T = 6500 K is above 6000 K" in n for n in r["notes"])
 
 
 def test_lint_is_cached_and_never_raises(tmp_path):

@@ -503,8 +503,10 @@ class ToolBox:
                 obj = json.loads(text)
             except ValueError:
                 obj = None
-            if isinstance(obj, dict):
-                return self.j({"notes": lines, **obj})
+            if isinstance(obj, dict):                     # merged with notes the tool wrote itself
+                old = obj.pop("notes", None)
+                old = old if isinstance(old, list) else ([old] if old else [])
+                return self.j({"notes": lines + old, **obj})
         return "\n".join(lines) + "\n" + text
 
     def _tb_tail(self) -> str:

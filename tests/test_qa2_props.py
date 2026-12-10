@@ -144,8 +144,14 @@ def test_scheil_start_below_liquidus_is_explained(tb):
 
 
 def test_scheil_duplicate_fcc_description_merged(tb):
+    # by default the TDB's REJECT_PHASE leaves L12_FCC out, so the duplicate cannot arise
+    text, _ = call(tb, "scheil_solidification", {"tdb": "CrNi-06Hal", "elements": ["CR", "NI"],
+                                                 "composition": {"CR": 0.3}, "step_temperature": 2})
+    assert "A1_FCC" not in next(ln for ln in text.splitlines() if "order of formation" in ln)
+    # asked for explicitly, its disordered state is merged into FCC_A1
     text, imgs = call(tb, "scheil_solidification", {"tdb": "CrNi-06Hal", "elements": ["CR", "NI"],
-                                                    "composition": {"CR": 0.3}, "step_temperature": 2})
+                                                    "composition": {"CR": 0.3}, "step_temperature": 2,
+                                                    "phases": ["LIQUID", "FCC_A1", "BCC_A2", "L12_FCC", "CRNI2"]})
     order = next(ln for ln in text.splitlines() if "order of formation" in ln)
     assert "A1_FCC" not in order and "FCC_A1" in order and "total 1.000" in order
     assert "merged into FCC_A1" in text and "exclude_phases=['L12_FCC']" in text
