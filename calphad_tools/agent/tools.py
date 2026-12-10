@@ -749,10 +749,14 @@ class ToolBox:
                   "(convert at.%/wt.% first). Validated with ESPEI before writing.",
                   {"components": STRS, "temperatures": NUMS, "temperature_unit": UNIT,
                    "values": {"type": "array", "items": {"type": "array"}}, "reference": S, "comment": S,
-                   "output": S}, ["components", "temperatures", "temperature_unit", "values", "reference", "output"])
-        def write_zpf_dataset(components, temperatures, temperature_unit, values, reference, output, comment=""):
+                   "output": S, "tdb": {**S, "description": "optional: check the phase names against this TDB"}},
+                  ["components", "temperatures", "temperature_unit", "values", "reference", "output"])
+        def write_zpf_dataset(components, temperatures, temperature_unit, values, reference, output, comment="",
+                              tdb=None):
             ds = expdata.make_zpf_dataset(components, temperatures, values, reference=reference, comment=comment,
                                           temperature_unit=temperature_unit)
+            if tdb:
+                expdata.check_phase_names(ds["phases"], calc.get_db(self._find_tdb(tdb)).phases, Path(tdb).name)
             out = self.outp(output if output.endswith(".json") else output + ".json", "zpf.json")
             expdata.write_dataset(ds, out)
             return f"wrote {self.rel(out)} ({len(ds['values'])} points, phases {ds['phases']})", []

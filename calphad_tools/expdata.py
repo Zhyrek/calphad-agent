@@ -337,7 +337,39 @@ def pop_to_zpf(path: str, components: Optional[Sequence[str]] = None, tdb_phases
             datasets.append(ds)
         except ZPFError as e:
             notes.append(f"label {label!r}: {e}")
+    notes = unresolved_phase_notes(datasets, tdb_phases, phase_map) + notes
     return datasets, notes
+
+
+def check_phase_names(phases: Sequence[str], tdb_phases: Sequence[str], source: str = "the TDB") -> None:
+    """ValueError naming the phases not in ``tdb_phases`` (with close matches: FCC -> FCC_A1)."""
+    import difflib
+    known = sorted({p.upper() for p in tdb_phases})
+    bad = [p for p in phases if str(p).upper() not in known]
+    if bad:
+        res = phase_resolver(known)
+        hints = {p: [res(p)] if res(p) in known else difflib.get_close_matches(str(p).upper(), known, n=3)
+                 for p in bad}
+        hint = "; ".join(f"{p}: did you mean {h}?" for p, h in hints.items() if h)
+        raise ValueError(f"phase(s) {bad} not in {source}" + (f" ({hint})" if hint else "") + f"; phases: {known}")
+
+
+def unresolved_phase_notes(datasets: Sequence[Dict], tdb_phases=None, phase_map=None) -> List[str]:
+    """Warning for phase names written as found in the source (POP files abbreviate: LIQ, BCC, FCC): ESPEI
+    matches dataset phases exactly against phase_models, so an unresolved name silently drops the data."""
+    known = {p.upper() for p in (tdb_phases or [])} | {str(v).upper() for v in (phase_map or {}).values()}
+    used = sorted({str(p).upper() for d in datasets for p in d.get("phases", [])})
+    bad = [p for p in used if p not in known]
+    if not bad:
+        return []
+    if tdb_phases:
+        return [f"WARNING: phase name(s) {bad} are not phases of the TDB (no unique match) and were written as "
+                f"found; ESPEI ignores data for phases outside phase_models - pass phase_map "
+                f"(e.g. {{\"{bad[0]}\": \"<TDB phase>\"}}); TDB phases: "
+                f"{sorted({p.upper() for p in tdb_phases})}"]
+    return [f"WARNING: phase names {bad} were written as found in the file (not resolved: no tdb given); ESPEI "
+            f"matches phase names exactly against phase_models and silently ignores the others - pass tdb=<the "
+            f"database> (resolves LIQ -> LIQUID, BCC -> BCC_A2, ...) or phase_map={{\"{bad[0]}\": \"...\"}}"]
 
 
 # ---------------------------------------------------------------------------

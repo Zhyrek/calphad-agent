@@ -309,13 +309,18 @@ def check_inputs(phase_models: str, datasets: str, settings: Optional[Dict] = No
         files = sorted(dsp.rglob("*.json"))
         if not files:
             problems.append(f"no *.json datasets under {datasets}")
+    disabled: List[str] = []
+    used_tags: Dict[str, List[str]] = {}
     for f in files:
         ds = _load_json(f)
         if not isinstance(ds, dict) or "output" not in ds:
             continue
         if ds.get("disabled"):
             counts["disabled"] = counts.get("disabled", 0) + 1
+            disabled.append(str(f.relative_to(dsp)))
             continue
+        for t in ds.get("tags") or []:
+            used_tags.setdefault(str(t), []).append(f.name)
         out = str(ds["output"])
         kind = ("ZPF" if out == "ZPF" else "ACR" if out.startswith("ACR") else
                 "fixed-config " + out if "solver" in ds else "equilibrium " + out)
@@ -338,6 +343,19 @@ def check_inputs(phase_models: str, datasets: str, settings: Optional[Dict] = No
                 warn.append(f"{f.name}: several T/P AND several compositions - ESPEI 0.9.1 "
                             "EquilibriumPropertyResidual compares these points in the wrong order; split the dataset "
                             "(at most one of n_P, n_T, n_X > 1)")
+    if disabled:
+        warn.append(f"{len(disabled)} dataset(s) disabled (\"disabled\": true, ESPEI skips them): "
+                    + ", ".join(disabled[:12]) + (" ..." if len(disabled) > 12 else ""))
+    if used_tags:
+        defined = set(((settings or {}).get("system") or {}).get("tags") or {})
+        undefined = sorted(t for t in used_tags if t not in defined)
+        if undefined:
+            which = ", ".join(f"{t} ({len(used_tags[t])} datasets, e.g. {used_tags[t][0]})" for t in undefined)
+            who = "system.tags of the YAML does not define" if settings else "nothing here defines"
+            warn.append(f"datasets carry tags that {who}: {which}. ESPEI changes a dataset only through "
+                        "system.tags (e.g. dft: {weight: 0.1, excluded_model_contributions: [idmix, mag]}); "
+                        "undefined tags do nothing, so these datasets are fitted as written"
+                        + ("" if settings else " - give the yaml to check"))
     no_fit = sorted(phases - set(fit_by_phase))
     if phases and no_fit and not (settings and settings.get("mcmc")):
         warn.append(f"no single-phase (fixed-configuration) data for {no_fit}: parameter generation gives them "
@@ -580,6 +598,15 @@ def mcmc_job(run_dir: str, display_dir: str = "", progress: Callable = None) -> 
         self.save_sampler_state()
 
     om.EmceeOptimizer.do_sampling = do_sampling
+
+    def optimal_parameters(trace_array, lnprob_array, kth=0):   # ESPEI writes mcmc.tdb from this
+        best = map_over_completed(trace_array, lnprob_array, state["done"])
+        if best is None:
+            state["no_map"] = True
+            return np.zeros(np.asarray(trace_array).shape[-1])
+        state["map_lnprob"], params = best
+        return params
+    om.optimal_parameters = optimal_parameters
     progress.cooperative = hasattr(progress, "stop_requested")     # stop between iterations, not inside one
     progress("setting up ESPEI (datasets, likelihood functions)", 0.0)
     t0 = time.time()
@@ -590,6 +617,9 @@ def mcmc_job(run_dir: str, display_dir: str = "", progress: Callable = None) -> 
     secs = time.time() - t0
     out = settings.get("output", {})
     names = [out.get("tracefile", "trace.npy"), out.get("probfile", "lnprob.npy"), out.get("output_db", "mcmc.tdb")]
+    no_map = bool(state.get("no_map")) or state["done"] == 0
+    if no_map and names[2] and (d / names[2]).exists():
+        (d / names[2]).unlink()                  # all-zero parameters, not a result: do not leave it behind
     files = [str(d / n) for n in names if n and (d / n).exists()]
     png = None
     try:
@@ -605,11 +635,40 @@ def mcmc_job(run_dir: str, display_dir: str = "", progress: Callable = None) -> 
                                if state["t_sampling"] and state["done"] else ""),
          f"lnprob mean {f.get('mean_lnprob')} -> {l.get('mean_lnprob')}, max {f.get('max_lnprob')} -> "
          f"{l.get('max_lnprob')}",
-         f"run dir {dd}: " + ", ".join(Path(x).name for x in files),
-         f"next: analyze_mcmc trace={dd} (convergence, burn-in, parameter statistics); mcmc_to_tdb trace={dd}"]
-    if state["interrupted"] and not (d / names[2]).exists():
-        L.append(f"(no {names[2]}: give analyze_mcmc tdb=<the MCMC input TDB>)")
-    return {"text": "\n".join(L), "files": files, "iterations_done": state["done"], "interrupted": state["interrupted"]}
+         f"run dir {dd}: " + ", ".join(Path(x).name for x in files)]
+    if no_map:
+        idb = (settings.get("mcmc") or {}).get("input_db")
+        L.append(f"NO completed MCMC iteration with a finite lnprob: no {names[2]} was written (it would hold "
+                 f"meaningless all-zero parameters); the start values are in the input database {idb}. "
+                 "Run espei_run_mcmc again with more iterations / let it run longer before stop_job.")
+    else:
+        if state["interrupted"] and state.get("map_lnprob") is not None:
+            L.append(f"{names[2]}: best parameters (MAP, lnprob {state['map_lnprob']:.4g}) of the "
+                     f"{state['done']} completed iterations only - a short, unconverged sample")
+        L.append(f"next: analyze_mcmc trace={dd} (convergence, burn-in, parameter statistics); "
+                 f"mcmc_to_tdb trace={dd}")
+        if state["interrupted"] and not (d / names[2]).exists():
+            L.append(f"(no {names[2]}: give analyze_mcmc tdb=<the MCMC input TDB>)")
+    return {"text": "\n".join(L), "files": files, "iterations_done": state["done"], "interrupted": state["interrupted"],
+            "mcmc_tdb_written": bool(names[2]) and (d / names[2]).exists()}
+
+
+def map_over_completed(trace: np.ndarray, lnprob: np.ndarray, n_done: int) -> Optional[Tuple[float, np.ndarray]]:
+    """(lnprob, parameters) of the best sample among the first ``n_done`` (completed) iterations, or None.
+
+    Replaces ``espei.utils.optimal_parameters`` for mcmc.tdb: emcee pre-allocates the chain with zeros for the
+    requested iterations, and ESPEI's version returns all zeros when only the first iteration completed (its
+    candidate loop is ``range(last nonzero iteration index)``), so a run stopped after one iteration wrote an
+    mcmc.tdb with every fitted parameter = 0."""
+    tr, lp = np.asarray(trace), np.asarray(lnprob)
+    if n_done < 1 or tr.ndim != 3 or lp.ndim != 2:
+        return None
+    tr, lp = tr[:, :n_done], lp[:, :n_done]
+    ok = np.isfinite(lp) & np.any(tr != 0, axis=-1)          # a sample that ran (not a zero-filled row)
+    if not ok.any():
+        return None
+    c, i = np.unravel_index(np.argmax(np.where(ok, lp, -np.inf)), lp.shape)
+    return float(lp[c, i]), tr[c, i].copy()
 
 
 def plot_lnprob_progress(run_dir: Path, progress_records: Optional[List[Dict]] = None) -> Optional[str]:

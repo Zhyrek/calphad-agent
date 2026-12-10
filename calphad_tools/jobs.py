@@ -114,8 +114,9 @@ def jobs_root(tb_or_out) -> Path:
 def job_dir(tb, job_id: str) -> Path:
     d = jobs_root(tb) / str(job_id).strip()
     if not (d / "spec.json").exists():
-        known = [p.name for p in sorted(jobs_root(tb).glob("*/spec.json"))][-8:] if jobs_root(tb).exists() else []
-        raise ValueError(f"no job {job_id!r} (known: {[Path(k).parent.name for k in known] or 'none'}; "
+        known = [p.parent.name for p in sorted(jobs_root(tb).glob("*/spec.json"))][-8:] if jobs_root(tb).exists() \
+            else []
+        raise ValueError(f"no job {job_id!r} (known: {known or 'none'}; "
                          "see list_jobs)")
     return d
 

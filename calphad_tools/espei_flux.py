@@ -216,12 +216,22 @@ def mcmc_script(fs: FluxSettings, run: Run) -> str:
         f"    dask worker --scheduler-file \"$SCHED\" --nworkers {fs.cores_per_node} --nthreads 1 \\",
         f"    --memory-limit {fs.worker_memory_limit} --no-dashboard",
         "",
-        "# 3) wait until workers have connected",
-        "python - <<'PY'",
+        f"# 3) wait until all {n_workers} workers have connected (up to 15 min); if some never do, start with",
+        "#    what connected if that is at least half of them (dask uses late workers as they join), else stop",
+        "python - <<'PY' || { flux cancel --all >/dev/null 2>&1 || true; kill $SCHED_PID 2>/dev/null; exit 1; }",
+        "import sys",
         "from distributed import Client",
         "c = Client(scheduler_file='scheduler.json')",
-        f"c.wait_for_workers({max(1, n_workers // 2)}, timeout=900)",
-        "print('dask workers connected:', len(c.scheduler_info()['workers']))",
+        "try:",
+        f"    c.wait_for_workers({n_workers}, timeout=900)",
+        "except Exception:  # noqa: BLE001 - dask raises TimeoutError",
+        "    pass",
+        "n = len(c.scheduler_info()['workers'])",
+        f"print(f'dask workers connected: {{n}} of {n_workers}')",
+        f"if n < {max(1, n_workers // 2)}:",
+        f"    sys.exit(f'only {{n}} of {n_workers} dask workers connected after 15 min - see dask-workers.log')",
+        f"if n < {n_workers}:",
+        f"    print(f'WARNING: starting the MCMC with {{n}} of {n_workers} workers')",
         "PY",
         "",
         "# 4) MCMC",
@@ -393,15 +403,29 @@ def phase_models_from_tdb(tdb: str, elements: Sequence[str], output: Optional[st
                           phases: Optional[Sequence[str]] = None) -> Dict:
     """ESPEI phase-models spec restricted to ``elements`` (pure-element constituents + VA)."""
     from .tdbparse import parse_tdb
+    import difflib
     db = parse_tdb(tdb)
-    els = {e.upper() for e in elements}
+    els = {str(e).strip().upper() for e in elements} - {"VA", "/-"}
+    tdb_els = ({e.upper() for e in db.elements}
+               or {s for p in db.phases.values() for sl in p.constituents for s in sl}) - {"VA", "/-"}
+    missing = sorted(els - tdb_els)
+    if missing or not els:
+        raise ValueError(f"element(s) {missing or list(elements)} not in {Path(tdb).name}; its elements: "
+                         f"{sorted(tdb_els)}")
+    if phases:
+        unknown = [p for p in phases if str(p).strip().upper() not in db.phases]
+        if unknown:
+            hints = {p: difflib.get_close_matches(str(p).upper(), list(db.phases), n=3, cutoff=0.5) for p in unknown}
+            hint = "; ".join(f"{p}: did you mean {h}?" for p, h in hints.items() if h)
+            raise ValueError(f"phase(s) {unknown} not in {Path(tdb).name}" + (f" ({hint})" if hint else "")
+                             + f"; its phases: {sorted(db.phases)}")
     allowed = els | {"VA"}
     out = {"components": sorted(els | ({"VA"} if any("VA" in sl for p in db.phases.values()
                                                     for sl in p.constituents) else set())),
            "phases": {}}
     skipped = []
     for name, ph in sorted(db.phases.items()):
-        if phases and name not in {p.upper() for p in phases}:
+        if phases and name not in {str(p).strip().upper() for p in phases}:
             continue
         subl = [[s for s in sl if s in allowed] for sl in ph.constituents]
         if any(not sl for sl in subl) or not any(s in els for sl in subl for s in sl):

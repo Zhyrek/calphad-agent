@@ -664,12 +664,14 @@ def twin_edits(tt: TDBText, edits: Sequence[Dict]) -> Tuple[List[Dict], List[str
     L12_FCC): without them the ordered phase's disordered state keeps the old description and can take over."""
     dis = disordered_parts(tt)
     extra, notes = [], []
-    named = set()
+    named = set()                       # parameters the caller edits itself: never a twin
     for ed in edits:
         try:
             named.add(tt.find(str(ed.get("target", "")))[0].name)
         except Exception:  # noqa: BLE001
             pass
+    twin_of: Dict[str, str] = {}        # twin parameter -> the edited parameter it follows (every edit of it:
+                                        # constant AND T term of the same parameter, QA B3)
     for ed in edits:
         tgt = str(ed.get("target", ""))
         if "(" not in tgt or str(ed.get("op", "set")).lower() not in ("set", "add", "scale", "remove"):
@@ -681,7 +683,8 @@ def twin_edits(tt: TDBText, edits: Sequence[Dict]) -> Tuple[List[Dict], List[str
         k = c.key
         ph = tt.db.phases.get(k.phase)
         for o in tt.parameters():
-            if o.key.phase == k.phase or o.key.phase not in dis or o.name in named:
+            if o.key.phase == k.phase or o.key.phase not in dis or o.name in named or \
+                    twin_of.get(o.name, c.name) != c.name:
                 continue
             oph = tt.db.phases.get(o.key.phase)
             if ph is None or oph is None or oph.site_ratios != ph.site_ratios:
@@ -692,9 +695,11 @@ def twin_edits(tt: TDBText, edits: Sequence[Dict]) -> Tuple[List[Dict], List[str
                 m = re.match(r"^\s*([A-Za-z0-9_]+\s*\()\s*([^,&]+)", tgt)
                 twin_target = m.group(1) + o.key.phase + tgt[m.end():] if m else o.name
                 extra.append({**ed, "target": twin_target})
-                named.add(o.name)
-                notes.append(f"also applied to {twin_target} (disordered part of {dis[o.key.phase]}, identical "
-                             f"to {c.name} before the edit); update_twins=false edits only the named parameter")
+                if o.name not in twin_of:
+                    notes.append(f"also applied to {twin_target} (disordered part of {dis[o.key.phase]}, "
+                                 f"identical to {c.name} before the edit); update_twins=false edits only the named "
+                                 "parameter")
+                twin_of[o.name] = c.name
     return extra, notes
 
 
@@ -757,6 +762,7 @@ class FreeParam:
     x0: float             # current value (user sign convention)
     typ: float            # typical magnitude of this kind of coefficient
     direct: bool          # True: symbol is a constant FUNCTION of the TDB (value = x); False: delta (value = x - x0)
+    kind: str = ""        # direct symbols: the basis the symbol multiplies where it is used (VV0020*T -> 'T')
 
     @property
     def scale(self) -> float:
@@ -765,7 +771,7 @@ class FreeParam:
     @property
     def unit(self) -> str:
         return {"const": "J/mol", "T": "J/mol/K", "TLNT": "J/mol/K", "T2": "J/mol/K2", "T3": "J/mol/K3",
-                "TINV": "J K/mol", "LNT": "J/mol"}.get(self.basis, "")
+                "TINV": "J K/mol", "LNT": "J/mol"}.get(self.kind or self.basis, "")
 
 
 def _parse_spec(spec) -> Tuple[str, Optional[str]]:
@@ -835,7 +841,7 @@ def resolve_free_params(tt: TDBText, specs=None, phase: Optional[str] = None) ->
             if len(terms) == 1 and terms[0].basis == "const":
                 x0 = terms[0].sign * terms[0].coef
                 kind = _symbol_kind(tt, c.name)
-                out.append(FreeParam(label, c.name, "const", c.name, x0, _typical(kind), True))
+                out.append(FreeParam(label, c.name, "const", c.name, x0, _typical(kind), True, kind))
                 continue
         while True:
             k += 1
@@ -1757,7 +1763,8 @@ def optimize_job(tdb: str, datasets_dir: str, out_dir: str, parameters=None, pha
             J[:, i] = (obj.zvec(xp) - obj.zvec(xm)) / (2 * h)
         if psd is not None:
             J = np.vstack([J, np.diag(1.0 / psd)])
-        fps_b = [FreeParam(f.label, f.target, f.basis, f.symbol, float(v), f.typ, f.direct) for f, v in zip(fps, xb)]
+        fps_b = [FreeParam(f.label, f.target, f.basis, f.symbol, float(v), f.typ, f.direct, f.kind)
+                 for f, v in zip(fps, xb)]
         fis = fisher_analysis(J, fps_b)
         std = np.array(fis["std"])
         corr = fis["corr"]
@@ -1792,10 +1799,21 @@ def optimize_job(tdb: str, datasets_dir: str, out_dir: str, parameters=None, pha
         except Exception as e:  # noqa: BLE001
             comp_txt = [f"comparison failed: {type(e).__name__}: {e}"]
     nll0, nll1 = -sum(by0.values()), -sum(by1.values())
+    fresh = []
+    if r is not None and any("the disordered part of" in w for w in obj.warnings):
+        try:       # the optimiser's model sees the ordered phase at the start value: score the written file too
+            fo = Objective(out_tdb, obj.datasets, [], phase_models, data_weights)
+            byf = fo.lnlike_by_type([])
+            fresh = [f"-lnL of the written TDB evaluated afresh: {-sum(byf.values()):.4f} ("
+                     + ", ".join(f"{k} {-byf[k]:.3f}" for k in byf if byf[k] or by1.get(k)) + "); it differs from "
+                     "the optimiser's value because of the ordered/disordered note below - trust this one"]
+        except Exception as e:  # noqa: BLE001
+            fresh = [f"(scoring the written TDB afresh failed: {type(e).__name__}: {e})"]
     L = [f"{method}: {status}; {state['nfev']} objective evaluations, {time.time() - t0:.1f} s"
          + (" (analytic gradients)" if use_analytic and method != "least_squares" else ""),
          f"-lnL (ESPEI): {nll0:.4f} -> {nll1:.4f}" + (" [+ prior]" if psd is not None else ""),
          "  per type: " + ", ".join(f"{k} {-by0[k]:.3f} -> {-by1[k]:.3f}" for k in by0 if by0[k] or by1[k]),
+         *fresh,
          "parameter                          before          after         change      approx std"]
     for p in ptab:
         L.append(f"{p['parameter']:<32} {p['before']:>12.6g} {p['after']:>14.8g} {p['change']:>+14.6g} "
