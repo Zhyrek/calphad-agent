@@ -8,6 +8,7 @@
 """
 from __future__ import annotations
 
+import math
 import warnings
 from pathlib import Path
 from typing import Dict, List, Optional
@@ -16,6 +17,7 @@ import matplotlib
 
 matplotlib.use("Agg")
 import matplotlib.pyplot as plt  # noqa: E402
+import numpy as np  # noqa: E402
 
 from .diagrams import KELVIN, TIELINE_COLOR, phases_for, to_celsius_axis  # noqa: E402
 from .mapping_tools import CHECK_SCHEMA, STYLE_SCHEMA  # noqa: E402
@@ -99,6 +101,30 @@ def _data_legend(legend):
     def gen(phases):
         return [], legend(phases)[1]
     return gen
+
+
+def _add_phase_key(ax, legend, phases) -> None:
+    """Shaded style: data markers are coloured by phase, so the legend gets a key 'phase (data colour)' after the
+    data references (open marker shapes = references, colour = phase)."""
+    from matplotlib.patches import Patch
+    phases = sorted(p for p in phases if p)
+    if not phases:
+        return
+    colors = legend(phases)[1]
+    leg = ax.get_legend()
+    handles = list(leg.legend_handles) if leg is not None else []
+    texts = [t.get_text() for t in leg.get_texts()] if leg is not None else []
+    for p in phases:
+        try:
+            c = colors[p]
+        except (KeyError, TypeError):
+            continue
+        handles.append(Patch(facecolor=c, edgecolor="none", label=p))
+        texts.append(f"{p} (data colour)")
+    if leg is not None:
+        leg.remove()
+    if handles:
+        ax.legend(handles, texts)
 
 
 def _legend_inside(ax, loc: str = "best") -> None:
@@ -220,7 +246,9 @@ def register(tb) -> None:
             "isotherm (3 elements + temperature; ZPF points within T_tolerance, tie-lines as segments). Omit tdb to "
             "plot only the data. Orientation: right (binary) / corners (ternary), default alphabetical; the data "
             "follow it.",
-            {"elements": STRS, "datasets_dir": S, "tdb": S, "tmin": N, "tmax": N,
+            {"elements": STRS, "datasets_dir": S, "tdb": S, "tmin": N,
+             "tmax": {**N, "description": "binary: top of the T axis (default: from the data, ~10% above the "
+                                          "highest ZPF temperature; 2500 K without data)"},
              "temperature": {**N, "description": "ternary isotherm temperature"},
              "T_tolerance": {**N, "description": "ternary: ZPF points within this many K of temperature (10)"},
              "temperature_unit": {"type": "string", "enum": ["K", "C"]}, "phases": STRS, "output_png": S,
@@ -236,7 +264,7 @@ def register(tb) -> None:
              "style": STYLE_SCHEMA, "check_mapping": CHECK_SCHEMA},
             ["elements", "datasets_dir"])
     def plot_diagram_with_data(elements, datasets_dir, tdb: Optional[str] = None, tmin: float = 300,
-                               tmax: float = 2500, temperature_unit: str = "K", phases=None,
+                               tmax: Optional[float] = None, temperature_unit: str = "K", phases=None,
                                output_png: Optional[str] = None, label_regions: Optional[bool] = None,
                                phase_labels=None,
                                label_style=None, formats=None, right: Optional[str] = None,
@@ -268,11 +296,23 @@ def register(tb) -> None:
         from .calc import get_db
         a, b = binary_order(els, right)
         comps = [a, b, "VA"]
-        lo, hi = tmin + off, tmax + off
+        datasets, nfiles, skipped = _load_datasets(tb.p(datasets_dir))
+        sys_zpf = [d for d in datasets.all() if d.get("output") == "ZPF" and set(d.get("components", [])) <= set(comps)]
+        lo = tmin + off
+        t_note = ""
+        if tmax is None:          # T range from the data (a fixed 2500 K leaves most Cu-Mg-like plots empty)
+            Ts = [float(t) for d in sys_zpf for t in np.atleast_1d(d.get("conditions", {}).get("T", []))]
+            if Ts:
+                hi = max(lo + 200.0, math.ceil((max(Ts) + 0.1 * (max(Ts) - lo) + 50.0) / 100.0) * 100.0)
+                t_note = (f"\nT axis up to {hi - off:g} {'°C' if off else 'K'} from the data (max ZPF T "
+                          f"{max(Ts) - off:.0f}); pass tmax to change it")
+            else:
+                hi = 2500.0 + off
+        else:
+            hi = tmax + off
         # x axis = X(b): binplot maps X(b), and ESPEI's dataplot converts each data point to X(b) by mass balance
         # (datasets store only the independent component), so the points follow the orientation
         conds = {v.P: 101325, v.T: (lo, hi, 10), v.X(b): (0, 1, 0.02), v.N: 1}
-        datasets, nfiles, skipped = _load_datasets(tb.p(datasets_dir))
         fig, ax = plt.subplots(figsize=(7.5, 5.2))
         ph = [p.upper() for p in phases] if phases else None
         with warnings.catch_warnings():
@@ -304,6 +344,11 @@ def register(tb) -> None:
                 ax.grid(False)
             dataplot(comps, ph, conds, datasets, ax=ax,
                      legend_generator=_data_legend(legend) if shaded and tdb else legend)
+            if shaded and tdb:
+                # the markers are coloured by phase: add the phase colour key next to the reference markers
+                _add_phase_key(ax, legend, {str(vv[0]) for d in sys_zpf for row in d.get("values", [])
+                                            for vv in row if vv and vv[0] and len(vv) > 2
+                                            and any(x is not None for x in np.atleast_1d(vv[2]))})
         n_pts = sum(len(d.get("values", [])) for d in datasets.all()
                     if d.get("output") == "ZPF" and set(d.get("components", [])) <= set(comps))
         ax.set_xlim(0, 1)
@@ -331,7 +376,7 @@ def register(tb) -> None:
         files = _save(fig, out, formats, label_regions, shaded)
         return (f"saved {', '.join(tb.rel(f) for f in files)}: {nfiles} dataset files loaded, {n_pts} ZPF points "
                 f"in {a}-{b}" + ("" if tdb else " (no TDB: data only)") + "\n"
-                + orientation_text("binary", [a, b], f"mole fraction {b.capitalize()}") + note
+                + orientation_text("binary", [a, b], f"mole fraction {b.capitalize()}") + note + t_note
                 + _skipped_note(skipped)), [out]
 
     @tb.add("plot_parameter_vs_data",

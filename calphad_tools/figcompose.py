@@ -233,6 +233,13 @@ def compose(paths: Sequence[str], out_png: str, layout=None, labels="(a)", title
         raise ValueError("images is empty")
     if label_position not in LABEL_POSITIONS:
         raise ValueError(f"label_position must be one of {LABEL_POSITIONS}")
+    if isinstance(titles, str):
+        titles = [titles]
+    for what, v in (("titles", titles), ("labels", labels)):
+        if isinstance(v, (list, tuple)) and len(v) and len(v) != n:
+            raise ValueError(f"{what} has {len(v)} entr{'y' if len(v) == 1 else 'ies'} for {n} images: give one per "
+                             f"image, in the same order (\"\" for none)"
+                             + (", or suptitle for one title over the whole figure" if what == "titles" else ""))
     ims = [open_image(p) for p in paths]
     if trim_whitespace:
         ims = [trim(im) for im in ims]
@@ -898,8 +905,16 @@ def register(tb) -> None:
             fmt = fmt or (src_ext if src_ext in ("png", "jpg", "tiff", "webp") else "png")
             out = tb.outp(None, f"{Path(src).stem}_edited.{fmt}")
         notes += save_raster(im, out, fmt, opts, dpi)
+        mode = im.mode
+        if fmt != "pdf":          # the mode of the file as written (e.g. LA is flattened to RGB for a JPG)
+            try:
+                from PIL import Image
+                with Image.open(out) as saved:
+                    mode = saved.mode
+            except Exception:  # noqa: BLE001 - keep the in-memory mode
+                pass
         txt = (f"saved {tb.rel(out)} ({fmt}, {size0[0]}x{size0[1]} -> {im.size[0]}x{im.size[1]} px, "
-               f"mode {im.mode})") + ("\n" + "\n".join(notes) if notes else "")
+               f"mode {mode})") + ("\n" + "\n".join(notes) if notes else "")
         return txt, ([out] if fmt in ("png", "jpg", "webp") else [])
 
     # --------------------------------------------------------- images_to_pdf

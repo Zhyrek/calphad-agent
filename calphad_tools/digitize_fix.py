@@ -83,15 +83,54 @@ def refit_blob(blob: np.ndarray, T: np.ndarray, k: int) -> Tuple[List[Tuple[floa
     y1, x1 = min(blob.shape[0], ys.max() + R + 1), min(blob.shape[1], xs.max() + R + 1)
     B = blob[y0:y1, x0:x1]
     picks, info = _pursuit(B, [T], max_k=k, min_gain=0.0)
-    while len(picks) < k and picks:                   # the blob is too small for k whole templates: stack extras
-        picks.append(picks[len(picks) % max(1, len(picks))])
-    if not picks:                                     # no position fits inside: centre of the blob
-        return [(float(xs.mean()), float(ys.mean()))] * k, {"k": k, "fallback": True}
+    distinct = len({(q[0], q[1]) for q in picks}) == len(picks)
+    if len(picks) < k or not distinct:
+        # the pursuit cannot place k whole templates (heavy overlap): never stack them on one pixel - spread k
+        # markers along the blob's long axis so that their union best matches the blob
+        cen, sinfo = split_long_axis(B, T, k)
+        return [(x + x0, y + y0) for y, x in cen], {"k": k, **sinfo}
     try:
         cen = _subpixel_refine(B, [T.astype(float)], picks)
     except Exception:  # noqa: BLE001 - the integer fit is still good
         cen = [(float(q[0]), float(q[1])) for q in picks]
     return [(x + x0, y + y0) for y, x in cen], {"k": k, "residual": info.get("residual")}
+
+
+def split_long_axis(B: np.ndarray, T: np.ndarray, k: int) -> Tuple[List[Tuple[float, float]], Dict]:
+    """k centres (y, x) evenly spaced along the principal axis of blob B, the spacing chosen so that the union of
+    k templates best matches the blob (IoU).  info: 'split' = 'long axis', 'spacing_px', and 'unresolved' when the
+    blob is not longer than one marker (the k positions are then a guess)."""
+    from .digitize import _stamp
+    ys, xs = np.nonzero(B)
+    P = np.column_stack([ys, xs]).astype(float)
+    c = P.mean(axis=0)
+    if len(P) > 2:
+        w, v = np.linalg.eigh(np.cov((P - c).T))
+        u = v[:, int(np.argmax(w))]
+    else:
+        u = np.array([0.0, 1.0])
+    proj = (P - c) @ u
+    mid = c + u * (proj.min() + proj.max()) / 2.0
+    tys, txs = np.nonzero(T)
+    t_len = float(np.ptp(np.column_stack([tys, txs]) @ u)) + 1.0          # template length along the axis
+    b_len = float(np.ptp(proj)) + 1.0
+    max_d = max(0.0, (b_len - t_len) / max(1, k - 1)) + 2.0
+    best = None
+    for d in np.linspace(0.0, max_d, 25):
+        cen = [mid + u * (i - (k - 1) / 2.0) * d for i in range(k)]
+        U = np.zeros(B.shape, bool)
+        for q in cen:
+            U |= _stamp(B.shape, T, (int(round(q[0])), int(round(q[1]))))
+        iou = float((U & B).sum()) / max(1.0, float((U | B).sum()))
+        if best is None or iou > best[0] + 1e-9:
+            best = (iou, d, cen)
+    iou, d, cen = best
+    size = math.sqrt(float(T.sum()) / math.pi) * 2
+    info = {"split": "long axis", "spacing_px": round(float(d), 2), "iou": round(iou, 3)}
+    if d < 0.15 * size:
+        info["unresolved"] = True
+        cen = [mid + u * (i - (k - 1) / 2.0) * max(d, 0.3 * size) for i in range(k)]
+    return [(float(q[0]), float(q[1])) for q in cen], info
 
 
 def snap_point(mask: np.ndarray, T: np.ndarray, px: float, py: float, radius: float) -> Tuple[float, float, bool]:

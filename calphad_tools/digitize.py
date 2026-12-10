@@ -317,8 +317,15 @@ def detect_ticks(rgb: np.ndarray, fr: Frame, dark_thr: Optional[float] = None) -
     res = {}
     for name, axis_pos, lo, hi, horiz in (("x", fr.bottom, fr.left, fr.right, True),
                                            ("y", fr.left, fr.top, fr.bottom, False)):
-        cand = _tick_scan(dark, axis_pos, lo, hi, fr.thickness, horiz, max_len)
-        cand = {k: _regular_ticks(v, lo, hi, max_len) for k, v in cand.items()}
+        raw_cand = _tick_scan(dark, axis_pos, lo, hi, fr.thickness, horiz, max_len)
+        # ticks are SHORT marks at the frame: a dark line that runs on past max_len (a phase boundary, an
+        # invariant line, a gridline) is not a tick - except at the frame ends, where the perpendicular frame edge
+        # hides a tick.  Without short candidates on either side (e.g. only gridlines), the long ones are kept.
+        short = {k: [(p, l) for p, l in v if l < max_len or min(abs(p - lo), abs(p - hi)) <= 2.5]
+                 for k, v in raw_cand.items()}
+        if any(sum(1 for p, l in v if l < max_len) >= 2 for v in short.values()):
+            raw_cand = short
+        cand = {k: _regular_ticks(v, lo, hi, max_len) for k, v in raw_cand.items()}
         # choose the side with more / more regular ticks
         best = max(cand.values(), key=lambda t: (len(t) >= 2, _regularity([p for p, _ in t]) + len(t) * 0.1))
         if len(best) < 2 and fr.boxed:          # try the opposite axis of a boxed frame
@@ -336,6 +343,22 @@ def detect_ticks(rgb: np.ndarray, fr: Frame, dark_thr: Optional[float] = None) -
             t["index"] = i
         res[name] = out
     return res
+
+
+def uneven_ticks(ticks: Dict[str, List[Dict]], rel: float = 0.12) -> str:
+    """Warning text when the numbered (major) ticks of an axis are not evenly spaced - usually a line touching the
+    axis (phase boundary, invariant) taken for a tick, or a missed tick; '' when all axes look regular."""
+    out = []
+    for ax in ("x", "y"):
+        pos = [t["px"] for t in ticks.get(ax, []) if "index" in t]
+        if len(pos) < 3:
+            continue
+        d = np.diff(pos)
+        if d.max() - d.min() > rel * np.median(d) and d.max() - d.min() > 2.0:
+            out.append(f"WARNING: the numbered {ax} ticks are UNEVENLY spaced (gaps {[round(float(v), 1) for v in d]} "
+                       f"px): some may be lines touching the axis, not ticks, or ticks were missed. Check the "
+                       f"preview; read labels only next to real ticks, or calibrate {ax} with range/pixels.")
+    return "\n".join(out)
 
 
 # ---------------------------------------------------------------------------
@@ -655,6 +678,11 @@ def _legend_boxes(fg: np.ndarray, fr: Frame) -> List[Tuple[int, int, int, int]]:
             y0, y1 = int(h1.pos), int(h2.pos)
             span = slice(y0 + max(3, (y1 - y0) // 6), y1 - max(3, (y1 - y0) // 6))
             if y1 - y0 <= 8:
+                continue
+            # a legend holds text and short handles, never another line across most of the box: a stack of
+            # parallel lines between h1 and h2 (tie-lines / hatching between two boundaries) is not a legend
+            if any(h1.pos + 2 < h.pos < h2.pos - 2 and min(h.end, x1) - max(h.start, x0) > 0.5 * (x1 - x0)
+                   for h in hl):
                 continue
             # rounded (fancybox) corners: the vertical edges sit up to ~8 px outside the straight top/bottom runs
             lc = max(inner[span, c].mean() for c in range(max(0, x0 - 9), x0 + 3))
@@ -976,10 +1004,11 @@ def detect_markers(rgb: np.ndarray, fr: Frame, color=None, tol: float = 35.0, ma
     clean = [p for p in props if _clean_single(p)]
     plot_clean = [p for p in clean if not in_leg(p.centroid[1], p.centroid[0])]
     size_src = "given"
+    n_size = 0
     if marker_size:
         a0 = math.pi * (marker_size / 2) ** 2 * 0.85
     elif plot_clean:
-        a0, _ = _size_mode([p.area for p in plot_clean])
+        a0, n_size = _size_mode([p.area for p in plot_clean])
         size_src = "most common isolated marker"
         leg = [p.area for p in clean if in_leg(p.centroid[1], p.centroid[0])]
         if color is not None and 1 <= len(leg) <= 3:
@@ -994,7 +1023,8 @@ def detect_markers(rgb: np.ndarray, fr: Frame, color=None, tol: float = 35.0, ma
             a0 = float(np.median(big))
         size_src = "median blob"
     r0 = math.sqrt(a0 / math.pi)
-    info.update({"marker_area_px": round(a0, 1), "marker_diameter_px": round(2 * r0, 1), "marker_size_from": size_src})
+    info.update({"marker_area_px": round(a0, 1), "marker_diameter_px": round(2 * r0, 1), "marker_size_from": size_src,
+                 "marker_size_examples": n_size})
     # 2nd pass with a size-aware opening that strips error-bar stems and curve stubs from marker bodies
     r2 = max(1.0, 0.3 * r0)
     body2 = ndi.binary_opening(filled, structure=_disk(r2))
@@ -2028,54 +2058,215 @@ def detect_open_markers(rgb: np.ndarray, fr: Frame, color=None, tol: float = 35.
 # ---------------------------------------------------------------------------
 # curves
 # ---------------------------------------------------------------------------
+def _small_holes(mask: np.ndarray, max_area: float) -> np.ndarray:
+    """Holes of the mask up to max_area px (the inside of open markers), not big enclosed regions."""
+    holes = ndi.binary_fill_holes(mask) & ~mask
+    lab, n = ndi.label(holes)
+    if not n:
+        return holes
+    areas = ndi.sum(holes, lab, range(1, n + 1))
+    return np.isin(lab, 1 + np.flatnonzero(areas <= max_area))
+
+
+def path_corners(pts: Sequence[Tuple[float, float]], span_px: float = 12.0, min_angle: float = 35.0,
+                 direction: str = "x") -> List[int]:
+    """Indices of sharp corners of a traced path: over ~span_px before and after a point the path turns by more
+    than min_angle degrees AND reverses its sense across the scan direction (a V: two boundaries of the same
+    colour meeting at an invariant point, not a smooth maximum)."""
+    P = np.asarray(pts, float)
+    if len(P) < 5:
+        return []
+    seg = np.r_[0.0, np.cumsum(np.hypot(*np.diff(P, axis=0).T))]
+    ang = np.zeros(len(P))
+    for i in range(1, len(P) - 1):
+        j0 = np.searchsorted(seg, seg[i] - span_px, side="right") - 1
+        j1 = np.searchsorted(seg, seg[i] + span_px, side="left")
+        if j0 < 0 or j1 >= len(P) or seg[i] - seg[j0] < 0.6 * span_px or seg[j1] - seg[i] < 0.6 * span_px:
+            continue
+        v1, v2 = P[i] - P[j0], P[j1] - P[i]
+        ci = 1 if direction == "x" else 0          # the coordinate across the scan direction
+        s1, s2 = v1[ci] / (abs(v1[1 - ci]) + 1e-9), v2[ci] / (abs(v2[1 - ci]) + 1e-9)
+        if not (s1 * s2 < 0 and min(abs(s1), abs(s2)) > 0.15):
+            continue
+        c = float(np.dot(v1, v2) / (np.linalg.norm(v1) * np.linalg.norm(v2) + 1e-9))
+        ang[i] = math.degrees(math.acos(max(-1.0, min(1.0, c))))
+    out = []
+    for i in np.flatnonzero(ang > min_angle):       # local maxima only, one per corner
+        lo_, hi_ = max(0, i - 3), min(len(P), i + 4)
+        if ang[i] == ang[lo_:hi_].max() and not (out and i - out[-1] <= 3):
+            out.append(int(i))
+    return out
+
+
 def trace_curve(rgb: np.ndarray, fr: Frame, color, tol: float = 35.0, step_px: int = 2,
                 direction: str = "x", start_px: Optional[Tuple[float, float]] = None,
-                remove_markers: bool = True) -> List[Tuple[float, float]]:
-    """Follow a line of a given colour; returns pixel points (x, y).  direction 'x' scans columns, 'y' rows.
-    With start_px the trace starts there and follows the curve outward in both directions (picks one of several
-    same-coloured curves); otherwise it starts at the first column that contains the colour."""
+                remove_markers: bool = True, info: Optional[Dict] = None,
+                stop_at_corners: bool = False) -> List[Tuple[float, float]]:
+    """Follow a line of a given colour; returns pixel points (x, y) in path order.  direction 'x' scans columns,
+    'y' rows.  With start_px the trace starts there and follows the curve outward in both directions (picks one of
+    several same-coloured curves); otherwise it starts at the first column that contains the colour.
+
+    Markers of the same colour are kept out of the trace: filled ones are removed, open outlines (their small inner
+    holes filled) form marker zones used only where the bare line is not found, and the walk coasts through them on
+    the local slope; after a gap a point is accepted only near that extrapolation.  ``info`` (a dict) receives 'gaps'
+    [(px0, px1)] where the trace was lost and bridged by a straight segment, 'corners' [(x, y) px] and, with
+    stop_at_corners, 'cut' = the corners where the trace was ended (only the branch containing start_px is kept)."""
     mask, _ = _foreground(rgb, background_color(rgb, fr), color=parse_color(color), tol=tol,
                           rivals=rival_colors(rgb, fr))
     pad = int(math.ceil(fr.thickness / 2 + 1))
     t, b, l, r = int(fr.top) + pad, int(math.ceil(fr.bottom)) - pad, int(fr.left) + pad, int(math.ceil(fr.right)) - pad
     inner = np.zeros_like(mask)
     inner[t:b + 1, l:r + 1] = mask[t:b + 1, l:r + 1]
-    if remove_markers:                       # drop compact blobs much thicker than the line
+    zone = np.zeros_like(inner)
+    if remove_markers:
+        # filled markers: compact blobs much thicker than the line are removed outright
         thick = ndi.binary_opening(inner, structure=_disk(2.5))
         inner = inner & ~ndi.binary_dilation(thick, iterations=1)
+        # open markers (outlines: their small inner holes filled) and leftovers: a marker ZONE whose pixels are
+        # used only when the line itself is not found nearby (a dense band of markers may sit right on the curve)
+        solid = inner | _small_holes(inner, math.pi * (0.02 * max(r - l, b - t)) ** 2)
+        zone = ndi.binary_dilation(ndi.binary_opening(solid, structure=_disk(2.5)), iterations=4)
+        # crumbs at marker tips (a few px, no extent) would attract the walk: treat them as marker zone too
+        lab_, n_ = ndi.label(inner & ~zone, structure=np.ones((3, 3), bool))
+        if n_:
+            small = [i + 1 for i, s_ in enumerate(ndi.find_objects(lab_))
+                     if max(s_[0].stop - s_[0].start, s_[1].stop - s_[1].start) < 15]
+            if small:
+                zone |= np.isin(lab_, small)
     lo, hi = (l, r) if direction == "x" else (t, b)
     jump = max(25, 8 * step_px)
+    gap_flag = max(2 * jump, 0.03 * (hi - lo))
+    gaps: List[Tuple[float, float]] = []
 
-    def centres(k):
+    if zone.any() and (inner & ~zone).sum() < 0.2 * inner.sum():
+        zone[:] = False                     # the line itself looks "thick": no marker zones then
+    # typical line width across the scan direction (runs on the bare line)
+    bare = inner & ~zone
+    runs_ = [_runs(bare[:, k] if direction == "x" else bare[k, :]) for k in range(lo, hi + 1, max(1, (hi - lo) // 200))]
+    rl = np.concatenate([e_ - s_ + 1 for s_, e_ in runs_] or [np.array([3])])
+    lw = float(np.median(rl)) if len(rl) else 3.0
+    # long stretches of bare line: safe places to pick the curve up again after it was lost among markers
+    blab, nb = ndi.label(bare, structure=np.ones((3, 3), bool))
+    long_ids = [i + 1 for i, s_ in enumerate(ndi.find_objects(blab)) if s_ is not None and
+                max(s_[0].stop - s_[0].start, s_[1].stop - s_[1].start) >= jump] if nb else []
+    long_line = np.isin(blab, long_ids) if long_ids else np.zeros_like(bare)
+
+    def candidates(k, ref):
+        """Candidate positions in column/row k and whether each lies in a marker zone.  A run much wider than the
+        line (the line merged with a marker outline) gives the point nearest the expected position inside it, not
+        its centre, so the trace goes straight through the marker instead of bending towards it."""
         line = inner[:, k] if direction == "x" else inner[k, :]
+        zl = zone[:, k] if direction == "x" else zone[k, :]
         s_, e_ = _runs(line)
-        return (s_ + e_) / 2.0
+        if not len(s_):
+            return np.zeros(0), np.zeros(0, bool)
+        c_ = (s_ + e_) / 2.0
+        if ref is not None:
+            wide = (e_ - s_ + 1) > 2 * lw + 1
+            c_ = np.where(wide, np.clip(ref, s_ + lw / 2, e_ - lw / 2), c_)
+        return c_, zl[np.clip(np.round(c_).astype(int), 0, len(zl) - 1)]
+
+    def zone_near(k, at, w=None):
+        w = jump if w is None else w
+        zl = zone[:, k] if direction == "x" else zone[k, :]
+        return bool(zl[int(max(0, at - w)):int(min(len(zl), at + w + 1))].any())
 
     def walk(ks, prev):
-        pts = []
+        pts, hist, zf = [], [], []            # hist: accepted (k, c) of this walk; zf: point in a marker zone
+        n_skip = n_hidden = 0                 # columns since the last point / of them with markers near the trace
         for k in ks:
-            c = centres(k)
+            if prev is not None:
+                n_skip += 1
+                n_hidden += zone_near(k, prev, jump + 0.5 * (abs(k - hist[-1][0]) if hist else 0))
+            ref, gap = prev, (abs(k - hist[-1][0]) if hist else 0)
+            if prev is not None and len(hist) >= 4:       # extrapolate the local slope
+                h = np.array(hist[-8:])
+                dk = h[-1, 0] - h[0, 0]
+                if dk:
+                    ref = prev + float(np.clip((h[-1, 1] - h[0, 1]) / dk, -4, 4)) * (k - hist[-1][0])
+            c, cz = candidates(k, ref)
             if not len(c):
                 continue
             if prev is None:
+                c = c[~cz] if (~cz).any() else c
                 cc = c[0]
             else:
-                cc = c[np.argmin(np.abs(c - prev))]
-                if abs(cc - prev) > jump:        # jumped to another curve: skip this column
-                    continue
+                if (~cz).any() and np.min(np.abs(c[~cz] - ref)) <= jump:
+                    c, cz = c[~cz], cz[~cz]   # the bare line (outside marker zones) near the expected position
+                cc = c[np.argmin(np.abs(c - ref))]
+                if len(hist) >= 4 and abs(cc - ref) > max(4.0, 1.5 * lw) + 0.3 * gap:
+                    if gap > jump:
+                        # re-acquiring after a gap: only near the extrapolation (looser the longer the gap), never
+                        # just "near the last point" - that bridges to whatever stray blob lies at that height
+                        if abs(cc - ref) > 0.5 * jump + 0.25 * gap:
+                            # ... or a long stretch of bare line near the last point (the curve turned while
+                            # hidden, e.g. a eutectic V under markers)
+                            # (only when the curve was hidden under markers, not when it simply was not there)
+                            ll = long_line[:, k] if direction == "x" else long_line[k, :]
+                            ok = [x_ for x_ in c if ll[int(round(x_))] and abs(x_ - prev) <= jump + 0.5 * gap]
+                            if gap <= 2 * jump or not ok or n_hidden < 0.5 * n_skip:
+                                continue
+                            cc = min(ok, key=lambda x_: abs(x_ - prev))
+                    else:
+                        if zone_near(k, prev):
+                            continue          # among markers: coast through on the extrapolation
+                        cc = c[np.argmin(np.abs(c - prev))]      # clean line turning sharply (a V at a eutectic)
+                        if abs(cc - prev) > jump:
+                            continue
+                elif len(hist) < 4 and abs(cc - ref) > jump:
+                    cc = c[np.argmin(np.abs(c - prev))]
+                    if abs(cc - prev) > jump:        # jumped to another curve: skip this column
+                        continue
+            if hist and abs(k - hist[-1][0]) > gap_flag:
+                gaps.append((hist[-1][0], float(k)))
+            zf.append(bool(cz[np.argmin(np.abs(c - cc))]))
+            n_skip = n_hidden = 0
             prev = cc
+            hist.append((float(k), float(cc)))
             pts.append((float(k), float(cc)) if direction == "x" else (float(cc), float(k)))
-        return pts
+        return pts, zf
 
     if start_px is None:
-        return walk(range(lo, hi + 1, step_px), None)
-    k0 = int(round(start_px[0] if direction == "x" else start_px[1]))
-    p0 = start_px[1] if direction == "x" else start_px[0]
-    k0 = min(max(k0, lo), hi)
-    right = walk(range(k0, hi + 1, step_px), p0)
-    left = walk(range(k0 - step_px, lo - 1, -step_px), right[0][1] if (right and direction == "x") else
-                (right[0][0] if right else p0))
-    return left[::-1] + right
+        pts, zf = walk(range(lo, hi + 1, step_px), None)
+        i_start = 0
+    else:
+        k0 = int(round(start_px[0] if direction == "x" else start_px[1]))
+        p0 = start_px[1] if direction == "x" else start_px[0]
+        k0 = min(max(k0, lo), hi)
+        right, zr = walk(range(k0, hi + 1, step_px), p0)
+        left, zl = walk(range(k0 - step_px, lo - 1, -step_px), right[0][1] if (right and direction == "x") else
+                        (right[0][0] if right else p0))
+        pts, zf = left[::-1] + right, zl[::-1] + zr
+        i_start = len(left)
+    kk = 0 if direction == "x" else 1
+    # corners from the points on the bare line only (wiggles through marker zones are not corners)
+    free_i = [i for i, z in enumerate(zf) if not z]
+    corners = [free_i[j] for j in path_corners([pts[i] for i in free_i], span_px=max(20.0, 8 * step_px), min_angle=40.0,
+                                               direction=direction)]
+    corner_px = [pts[i] for i in corners]
+    cut = []
+    if stop_at_corners and corners:
+        before = [i for i in corners if i < i_start]
+        after = [i for i in corners if i > i_start]
+        i0 = before[-1] if before else 0
+        i1 = after[0] if after else len(pts) - 1
+        cut = [pts[i] for i in (before[-1:] + after[:1])]
+        pts, zf = pts[i0:i1 + 1], zf[i0:i1 + 1]
+        gaps = [g for g in gaps if min(pts[0][kk], pts[-1][kk]) <= min(g) and max(g) <= max(pts[0][kk], pts[-1][kk])]
+    if info is not None:
+        # gaps as (k0, k1): columns (direction x) or rows (direction y) between which the trace was lost
+        ends = []                           # trace ends short of the frame although the colour continues
+        if pts and not cut:
+            ks_ = [p_[kk] for p_ in pts]
+            k_lo, k_hi = min(ks_), max(ks_)
+            prof = inner.any(axis=0) if direction == "x" else inner.any(axis=1)
+            if k_lo - lo > gap_flag and prof[lo:int(k_lo) - int(jump)].sum() > jump:
+                ends.append(k_lo)
+            if hi - k_hi > gap_flag and prof[int(k_hi) + int(jump):hi + 1].sum() > jump:
+                ends.append(k_hi)
+        info.update({"gaps": gaps, "corners": corner_px, "cut": cut, "direction": direction, "ends": ends,
+                     "through_markers": float(np.mean(zf)) if zf else 0.0})
+    return pts
 
 
 # ---------------------------------------------------------------------------
@@ -2992,6 +3183,19 @@ def _cal(axes_spec: Dict, ticks, fr: Frame) -> Tuple[AxisCal, AxisCal]:
             calibrate_axis(ys, ticks["y"], fr.top, fr.bottom, "y"))
 
 
+def raster_calibration(image_path: str, axes_spec: Dict) -> Dict:
+    """edit_figure calibration {pixel_box, xlim, ylim, xscale, yscale} of a foreign image from the digitize axes
+    spec ({x: {ticks: {i: value}} | {range: [..]} | {pixels: ..}, y: ...}), using the frame and numbered ticks
+    that digitize_setup detects on the image."""
+    rgb = load_rgb(image_path)
+    fr = detect_frame(rgb)
+    calx, caly = _cal(axes_spec, detect_ticks(rgb, fr), fr)
+    return {"pixel_box": [fr.left, fr.top, fr.right, fr.bottom],
+            "xlim": [float(calx.to_value(fr.left)), float(calx.to_value(fr.right))],
+            "ylim": [float(caly.to_value(fr.bottom)), float(caly.to_value(fr.top))],
+            "xscale": calx.scale, "yscale": caly.scale}
+
+
 def register(tb) -> None:
     S = {"type": "string"}
     N = {"type": "number"}
@@ -3088,7 +3292,12 @@ def register(tb) -> None:
         colours = "ink colours inside the plot (most first; give one as digitize_points color): " + ", ".join(
             f"{c['name']} {c['color']} ({c['pixels']} px)" for c in clusters[:8])
         n_fl = sum(is_flagged(m) for m in markers if not m.in_legend)
+        n_ex = info.get("marker_size_examples", 0)
+        unsure = info.get("marker_size_from") != "most common isolated marker" or n_ex < 5
         auto = (f"auto marker estimate: {len(markers)} candidates, diameter ~{info.get('marker_diameter_px', '?')} px"
+                + (f" (UNCERTAIN: only {n_ex} isolated marker-like blob(s) of that size - markers here touch lines/"
+                   "curves or each other; digitize_points with color=... measures them per series, or pass "
+                   "marker_size_px)" if unsure else "")
                 + (f" ({n_fl} may be overlapping markers)" if n_fl else "")
                 + (f", legend box(es) at {info['legend_boxes']}" if info.get("legend_boxes") else ""))
         if tri is not None:
@@ -3117,6 +3326,9 @@ def register(tb) -> None:
                f"             y0..y{ny - 1} at px {[t['px'] for t in ticks['y'] if 'index' in t]}  (y0 = top)",
                colours, auto,
                "If ticks are missing/wrong, calibrate with range (frame-edge values) or pixels instead."]
+        uneven = uneven_ticks(ticks)
+        if uneven:
+            txt.insert(4, uneven)
         return "\n".join(txt), [prev]
 
     @tb.add("digitize_points", "Step 2: extract markers (data points) from a figure after digitize_setup. Filters: "
@@ -3481,10 +3693,27 @@ def register(tb) -> None:
                     continue
             blobs[key] = (k, i, comp, members)
         for key, (k, i, comp, members) in blobs.items():
-            cen, info = refit_blob(comp, T, k)
             others = sorted(set(members) - {i})
+            mem_px = [(float(by_idx[j]["x_px"]), float(by_idx[j]["y_px"])) for j in sorted(set(members) | {i})]
+            if k >= 2 and len(mem_px) == k and min(math.hypot(a[0] - b[0], a[1] - b[1]) for n_, a in
+                                                   enumerate(mem_px) for b in mem_px[n_ + 1:]) > 0.2 * size:
+                # the blob already holds exactly k separate detections: keep them (a refit can only do worse)
+                for j in sorted(set(members) | {i}):
+                    drop.discard(j)
+                    by_idx[j]["note"] = f"count {k} confirmed by user (blob of #{i})"
+                log.append(f"#{i}: {k} point(s) - the blob already holds {k} separate detections "
+                           f"(#{', #'.join(map(str, sorted(set(members) | {i})))}): kept as they are")
+                continue
+            cen, info = refit_blob(comp, T, k)
             log.append(f"#{i}: {k} point(s)" + (f" (replaces #{', #'.join(map(str, others))} in the same blob)"
                                                if others else ""))
+            if info.get("unresolved"):
+                log.append(f"  WARNING #{i}: the blob is hardly larger than one marker - could not resolve {k} "
+                           f"markers; placed them {0.3 * size:.1f} px apart along its long axis (positions are a "
+                           "guess: check the enlarged view, or add/remove points by hand)")
+            elif info.get("split"):
+                log.append(f"  #{i}: markers overlap too much for template fitting - spread along the blob's "
+                           f"long axis ({info['spacing_px']} px apart, fit IoU {info['iou']}); check the enlarged view")
             base = by_idx[i]
             for (px, py) in cen:
                 new.append({**base, "x_px": px, "y_px": py, "score": 0.9,
@@ -3496,10 +3725,23 @@ def register(tb) -> None:
             else:
                 px, py = float(calx.to_px([a[0]])[0]), float(caly.to_px([a[1]])[0])
             sx, sy, ok = snap_point(mask, T, px, py, 0.8 * size)
+            # already there? (a detection kept from the run, or one added/refitted in this call)
+            near = [(math.hypot(float(q["x_px"]) - sx, float(q["y_px"]) - sy), q) for q in
+                    [r for r in rows if int(r["index"]) not in drop] + new]
+            dmin, q = min(near, key=lambda t_: t_[0]) if near else (1e9, None)
+            qdesc = (f"#{q['index']} ({float(q['x']):.4g}, {float(q['y']):.4g})" if q is not None and
+                     q.get("x") not in (None, "") and "added by user" not in (q.get("note") or "") else "a point")
+            if ok and dmin < 0.3 * size:
+                log.append(f"NOT added ({a[0]:g}, {a[1]:g}): it snapped onto the marker already detected as {qdesc} "
+                           f"({dmin:.1f} px away) - a duplicate. To add a hidden marker there, give its position "
+                           "more precisely or use counts on that detection.")
+                continue
             new.append({**(rows[0] if rows else {}), "x_px": sx, "y_px": sy, "score": 0.9 if ok else 0.6,
                         "note": "added by user" + (" (snapped to a marker)" if ok else " (at the given position)")})
             log.append(f"added a point near ({a[0]:g}, {a[1]:g})" + (" - snapped to a marker" if ok else
-                                                                   " - nothing marker-like there, kept as given"))
+                                                                   " - nothing marker-like there, kept as given")
+                       + (f" - WARNING: only {dmin:.1f} px from {qdesc}: check it is not the same marker"
+                          if dmin < 0.7 * size else ""))
         keep = [r for r in rows if int(r["index"]) not in drop] + new
         keep.sort(key=lambda r: (float(r["x_px"]), float(r["y_px"])))
         pxs = np.array([[float(r["x_px"]), float(r["y_px"])] for r in keep]) if keep else np.zeros((0, 2))
@@ -3561,14 +3803,20 @@ def register(tb) -> None:
 
     @tb.add("digitize_curve", "Step 2 (lines): trace a plotted line of a given colour after digitize_setup and "
             "sample it (e.g. a liquidus curve). direction 'x' (default) scans columns; use 'y' for steep curves. "
-            "Optional x_values to interpolate onto; start_at [x, y] data values to pick one of several curves.",
+            "Optional x_values to interpolate onto; start_at [x, y] data values to pick one of several curves. "
+            "Points are written in path order; same-coloured markers are skipped; gaps bridged by a straight "
+            "segment and sharp corners (two boundaries meeting) are reported.",
             {**src, "axes": {"type": "object", "properties": {"x": _AXIS_SPEC, "y": _AXIS_SPEC}}, "color": S,
              "tolerance": N, "direction": {"type": "string", "enum": ["x", "y"]}, "step_px": {"type": "integer"},
              "x_values": {"type": "array", "items": N}, "start_at": {"type": "array", "items": N},
+             "stop_at_corners": {"type": "boolean", "description": "keep only the branch containing start_at: end "
+                                 "the trace at sharp corners where another boundary of the same colour continues "
+                                 "(e.g. solvus -> solidus at an invariant). Default: true for direction 'y' with "
+                                 "start_at, false otherwise (a liquidus is traced across its eutectic)"},
              "series": S, "output_csv": S}, ["image", "axes", "color"])
     def digitize_curve(image, axes, color, page=None, crop=None, dpi=None, tolerance: float = 35.0,
                        direction: str = "x", step_px: int = 2, x_values=None, start_at=None, series=None,
-                       output_csv=None):
+                       output_csv=None, stop_at_corners=None):
         import csv
         work = _work(image, page, crop, dpi)
         st = _setup(work)
@@ -3577,18 +3825,49 @@ def register(tb) -> None:
         start_px = None
         if start_at:
             start_px = (float(calx.to_px(start_at[0])), float(caly.to_px(start_at[1])))
-        pts = trace_curve(rgb, fr, color, tol=tolerance, step_px=step_px, direction=direction, start_px=start_px)
+        if stop_at_corners is None:
+            stop_at_corners = bool(direction == "y" and start_px is not None)
+        tinfo: Dict = {}
+        pts = trace_curve(rgb, fr, color, tol=tolerance, step_px=step_px, direction=direction, start_px=start_px,
+                          info=tinfo, stop_at_corners=bool(stop_at_corners))
         if len(pts) < 2:
             raise ValueError(f"no line of colour {color!r} found (try a larger tolerance or check digitize_setup colours)")
         px = np.array(pts)
-        xs, ys = calx.to_value(px[:, 0]), caly.to_value(px[:, 1])
-        order = np.argsort(xs)
-        xs, ys = xs[order], ys[order]
+        xs, ys = calx.to_value(px[:, 0]), caly.to_value(px[:, 1])      # in path order (not re-sorted)
         if x_values:
+            order = np.argsort(xs, kind="stable")
+            xo, yo = xs[order], ys[order]
             xv = np.asarray(x_values, dtype=float)
-            inside = (xv >= xs.min()) & (xv <= xs.max())
-            ys = np.interp(xv[inside], xs, ys)
+            inside = (xv >= xo.min()) & (xv <= xo.max())
+            ys = np.interp(xv[inside], xo, yo)
             xs = xv[inside]
+        notes = []
+
+        def _val(pt):
+            return f"({float(calx.to_value(pt[0])):.4g}, {float(caly.to_value(pt[1])):.4g})"
+        to_v = calx.to_value if direction == "x" else caly.to_value
+        if tinfo.get("gaps"):
+            notes.append(f"WARNING: the trace was lost and bridged by a straight segment over {len(tinfo['gaps'])} "
+                         f"gap(s): {direction} " + ", ".join(f"{float(to_v(a)):.4g}..{float(to_v(b)):.4g}"
+                                                             for a, b in tinfo["gaps"][:6])
+                         + " - the curve is hidden (markers/labels) or ends there; check the overlay and do not "
+                           "trust values inside the gaps (x_values there are interpolated).")
+        if tinfo.get("ends"):
+            notes.append(f"the trace stops at {direction} " + ", ".join(f"{float(to_v(k_)):.4g}" for k_ in tinfo["ends"])
+                         + " although this colour continues further (curve lost under markers, or another curve): "
+                           "trace the rest with its own start_at if it belongs to this curve.")
+        if tinfo.get("through_markers", 0) > 0.2:
+            notes.append(f"WARNING: {100 * tinfo['through_markers']:.0f}% of the trace runs through markers of the "
+                         "same colour (the line is hidden under them): values there may be off by up to a marker "
+                         "radius - compare with the overlay, or prefer digitize_points for the data.")
+        if tinfo.get("cut"):
+            notes.append("stopped at sharp corner(s) " + ", ".join(_val(p) for p in tinfo["cut"])
+                         + ": another boundary of the same colour continues there (kept only the branch containing "
+                           "start_at; trace the other with its own start_at, or stop_at_corners=false).")
+        elif tinfo.get("corners"):
+            notes.append("the trace passes sharp corner(s) at " + ", ".join(_val(p) for p in tinfo["corners"][:6])
+                         + " (where two boundaries of this colour meet; stop_at_corners=true keeps only the branch "
+                           "containing start_at).")
         name = series or color
         out_csv = tb.outp(output_csv, f"{Path(work).stem}_{str(name).replace('#', '')}_curve.csv")
         with open(out_csv, "w", newline="") as f:
@@ -3607,6 +3886,7 @@ def register(tb) -> None:
                                 "colour": "#%02x%02x%02x" % tuple(int(v * 255) for v in parse_color(color)),
                                 "csv": tb.rel(out_csv)}, cal_desc, checks)
         return (f"{len(xs)} curve points -> {tb.rel(out_csv)}; x {xs.min():.4g}..{xs.max():.4g}, "
-                f"y {ys.min():.4g}..{ys.max():.4g}. Check the overlay (magenta trace).\n"
+                f"y {ys.min():.4g}..{ys.max():.4g} (in path order). Check the overlay (magenta trace).\n"
+                + "".join(n + "\n" for n in notes) +
                 f"provenance figure (all series from this image so far, values mapped back onto the original): "
                 f"{tb.rel(prov_png)} - SHOW it to the user so they can check the data at a glance."), [ov, prov_png]

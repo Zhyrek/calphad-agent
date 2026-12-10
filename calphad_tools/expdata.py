@@ -513,12 +513,45 @@ def pdf_text(path: str, pages: Optional[str] = None, max_chars: int = 60000) -> 
     return s
 
 
+def pdf_page_count(path: str) -> Optional[int]:
+    """Number of pages of a PDF (None when no PDF library/tool can tell)."""
+    try:
+        import fitz  # pymupdf
+        with fitz.open(path) as doc:
+            return int(doc.page_count)
+    except ImportError:
+        pass
+    except Exception:  # noqa: BLE001 - try the next reader
+        pass
+    try:
+        from pypdf import PdfReader
+        return len(PdfReader(path).pages)
+    except Exception:  # noqa: BLE001
+        pass
+    import re
+    import shutil
+    import subprocess
+    exe = shutil.which("pdfinfo")
+    if exe:
+        r = subprocess.run([exe, path], capture_output=True, text=True)
+        m = re.search(r"^Pages:\s+(\d+)", r.stdout or "", re.M)
+        if m:
+            return int(m.group(1))
+    return None
+
+
 def render_pdf_page(path: str, page: int, out_png: str, dpi: int = 110) -> str:
     """Render one PDF page (1-based) to PNG so a vision-capable LLM can read tables/figures."""
     import shutil
     import subprocess
     out = Path(out_png)
     out.parent.mkdir(parents=True, exist_ok=True)
+    if not Path(path).exists():
+        raise FileNotFoundError(f"no such PDF: {path}")
+    n = pdf_page_count(path)
+    if n is not None and not 1 <= int(page) <= n:
+        raise ValueError(f"page {page} is out of range: {Path(path).name} has {n} page{'s' if n != 1 else ''} "
+                         f"(pages are numbered 1..{n})")
     try:
         import fitz  # pymupdf
         doc = fitz.open(path)
@@ -531,8 +564,11 @@ def render_pdf_page(path: str, page: int, out_png: str, dpi: int = 110) -> str:
     if not exe:
         raise RuntimeError("install pymupdf (pip install pymupdf) or poppler (pdftoppm) to render PDF pages")
     stem = out.with_suffix("")
-    subprocess.run([exe, "-f", str(page), "-l", str(page), "-r", str(dpi), "-png", "-singlefile",
-                    path, str(stem)], check=True)
+    r = subprocess.run([exe, "-f", str(page), "-l", str(page), "-r", str(dpi), "-png", "-singlefile",
+                        path, str(stem)], capture_output=True, text=True)
+    if r.returncode != 0 or not Path(str(stem) + ".png").exists():
+        raise RuntimeError(f"could not render page {page} of {Path(path).name} (pdftoppm exit {r.returncode}: "
+                           f"{(r.stderr or '').strip()[:300] or 'no message'})")
     return str(stem) + ".png"
 
 

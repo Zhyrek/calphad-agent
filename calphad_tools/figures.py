@@ -22,7 +22,7 @@ import os
 import pickle
 import re
 from pathlib import Path
-from typing import Any, Callable, Dict, List, Optional, Sequence
+from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple
 
 import matplotlib
 
@@ -165,6 +165,28 @@ def raster_figure(img_path: str, calibration: Optional[Dict] = None):
     ov.set_axis_off()
     ov.set_label("overlay")
     return fig
+
+
+def _check_uncalibrated(fig) -> None:
+    """An uncalibrated image overlay spans 0..1; data values (e.g. T = 1000) drawn on it would blow the saved
+    figure up to absurd sizes - say what is missing instead."""
+    ov = next((a for a in fig.axes if a.get_label() == "overlay"), None)
+    if ov is None:
+        return
+    far = []
+    for art in list(ov.lines) + list(ov.collections) + list(ov.patches) + list(ov.texts):
+        try:
+            bb = art.get_window_extent(fig.canvas.get_renderer())
+        except Exception:  # noqa: BLE001
+            continue
+        W, H = fig.bbox.width, fig.bbox.height
+        if bb.x0 < -W or bb.x1 > 2 * W or bb.y0 < -H or bb.y1 > 2 * H:
+            far.append(art)
+    if far:
+        raise ValueError("this image is not calibrated: without calibration x and y are 0-1 fractions of the "
+                         "image, so data values (e.g. a temperature) land far outside it. Pass calibration: "
+                         "{x: {ticks: {i: value}}, y: {ticks: {...}}} with the tick numbers from digitize_setup "
+                         "(or {range: [left, right]}), or {pixel_box: [l, t, r, b], xlim: [..], ylim: [..]}.")
 
 
 def _is_secondary(a) -> bool:
@@ -547,6 +569,23 @@ def _transform(ax, fig, coords: str):
     return {"axes": ax.transAxes, "figure": fig.transFigure}.get(coords, ax.transData)
 
 
+_COMMON_KEYS = {"op", "axes", "coords", "units", "data", "csv", "where", "transform", "read", "sheet", "label",
+                "colorbar", "colorbar_label", "norm", "cmap", "vmin", "vmax", "zorder", "alpha", "color", "gid"}
+
+
+def unknown_op_keys(kind: str, op: Dict) -> Tuple[List[str], List[str]]:
+    """(keys of op not in its syntax / the common keys, the op's own keys from its syntax line).  Used to explain
+    failures ("unknown key ymin; expected y1, y2") and to report keys a built-in op silently ignores."""
+    help_ = op_help(kind)
+    if not help_:
+        return [], []
+    body = help_[help_.find("{") + 1:] if "{" in help_ else help_
+    own = list(dict.fromkeys(t for t in re.findall(r"[A-Za-z_][A-Za-z0-9_]*", body) if t != kind))
+    allowed = set(own) | _COMMON_KEYS | _DRAW_STYLE | _SCATTER_STYLE | _TEXT_STYLE | _PATCH_STYLE
+    bad = [k for k in op if k not in allowed and not str(k).endswith("_col")]
+    return bad, own
+
+
 def apply_ops(fig, ops: Sequence[Dict], resolve=lambda p: p) -> List[str]:
     """Apply operations to a figure; returns notes (e.g. indices of newly created axes)."""
     from matplotlib import patches as mp
@@ -575,6 +614,11 @@ def apply_ops(fig, ops: Sequence[Dict], resolve=lambda p: p) -> List[str]:
             if kind in OPS:
                 OPS[kind](ctx)
                 continue
+            if kind in BUILTIN_HELP:
+                bad, own = unknown_op_keys(kind, op)
+                if bad:
+                    notes.append(f"op {n} ({kind}): ignored unknown key(s) {', '.join(map(str, bad))} - "
+                                 f"expected {', '.join(own)}")
             coords, mode, tr = ctx.coords, ctx.mode, ctx.tr
             d = ctx.cols()
             X, Y, dX, dY = ctx.X, ctx.Y, ctx.dX, ctx.dY
@@ -720,8 +764,17 @@ def apply_ops(fig, ops: Sequence[Dict], resolve=lambda p: p) -> List[str]:
                             if k in ("color", "edgecolor", "facecolor"):
                                 _pick({k: op[k]}, {k})
                             getattr(a, f"set_{k}")(op[k])
-                    if "new_label" in op:
+                if "new_label" in op:
+                    # rename, not add: the artists AND their existing legend entry (phase diagrams use proxy
+                    # handles, so the legend entry is not one of the matched artists)
+                    old_labels = {a.get_label() for a in hits}
+                    for a in hits:
                         a.set_label(op["new_label"])
+                    leg = ax.get_legend()
+                    if leg is not None:
+                        for t in leg.get_texts():
+                            if t.get_text() in old_labels:
+                                t.set_text(op["new_label"])
                 notes.append(f"op {n}: styled {len(hits)} artist(s)")
             elif kind == "remove":
                 hits = _match_artists(ax, op["match"])
@@ -745,6 +798,10 @@ def apply_ops(fig, ops: Sequence[Dict], resolve=lambda p: p) -> List[str]:
                                  + f". Known ops: {', '.join(all_op_names())}")
         except Exception as e:  # noqa: BLE001 - report which operation failed, with that op's syntax
             syntax = op_help(kind) if kind in all_op_names() else ""
+            bad, own = unknown_op_keys(kind, op) if syntax else ([], [])
+            if bad:      # the usual cause: a key the op does not know (e.g. hspan ymin/ymax instead of y1/y2)
+                raise ValueError(f"operation {n} ({kind}): unknown key(s) {', '.join(map(str, bad))}; expected "
+                                 f"{', '.join(own)}\nSyntax: {syntax}\n(error was {type(e).__name__}: {e})") from None
             raise ValueError(f"operation {n} ({kind or '?'}) failed: {type(e).__name__}: {e}"
                              + (f"\nSyntax: {syntax}" if syntax else "")
                              + "\n(plot_ops_help gives the syntax of any op)") from None
@@ -859,7 +916,11 @@ def _set_axes(ax, op: Dict, mode: str):
         if k in op:
             getattr(ax, f"set_{k}")(op[k])
     if "grid" in op:
-        ax.grid(bool(op["grid"]), alpha=0.35)
+        if op["grid"]:
+            ax.grid(True, alpha=0.35)
+        else:          # (matplotlib re-enables the grid when line properties come with False)
+            ax.grid(False)
+            ax.grid(False, which="minor")
     if "aspect" in op:
         ax.set_aspect(op["aspect"])
     if op.get("invert_x"):
@@ -1051,20 +1112,37 @@ def register(tb) -> None:
              "<name>_edited.png); same name as image to overwrite"},
              "formats": {"type": "array", "items": {"type": "string"}, "description": "extra formats e.g. pdf, svg"},
              "dpi": {"type": "integer"}, "transparent": {"type": "boolean"},
-             "calibration": {"type": "object", "description": "only for images without an editable copy"}},
+             "calibration": {"type": "object", "description": "only for images without an editable copy (a "
+                             "foreign PNG): {pixel_box: [left, top, right, bottom] px of the plot frame, xlim: [x at "
+                             "left, x at right], ylim: [y at bottom, y at top]} OR the digitize axes spec {x: {ticks: "
+                             "{i: value}} | {range: [..]}, y: {...}} - the frame and numbered ticks digitize_setup "
+                             "found for this image are reused. Without it, x/y are 0-1 fractions of the image."}},
             ["image", "operations"])
     def edit_figure(image: str, operations, output: Optional[str] = None, formats=None, dpi: Optional[int] = None,
                     calibration: Optional[Dict] = None, transparent: bool = False):
         p = tb.p(image)
         fig = load_figure(p)
         mode = "editable figure"
+        cal_note = ""
         if fig is None:
+            if calibration and "pixel_box" not in calibration and any(k in calibration for k in ("x", "y", "axes")):
+                # the digitize calibration: frame + numbered ticks as digitize_setup finds them on this image
+                from .digitize import raster_calibration
+                calibration = raster_calibration(p, calibration.get("axes") or calibration)
+                cal_note = (f"\ncalibration from the detected frame px {[round(v, 1) for v in calibration['pixel_box']]}"
+                            f": x {calibration['xlim'][0]:.4g}..{calibration['xlim'][1]:.4g}, "
+                            f"y {calibration['ylim'][0]:.4g}..{calibration['ylim'][1]:.4g}")
+            elif calibration and "pixel_box" not in calibration:
+                raise ValueError("calibration needs pixel_box + xlim + ylim, or the digitize axes spec {x: {ticks: "
+                                 "{i: value}}, y: {...}} (tick numbers from digitize_setup)")
             fig = raster_figure(p, calibration)
             mode = "image overlay (" + ("calibrated data coordinates" if calibration else "0-1 image fractions") + ")"
         if formats is None and any(str(o.get("op", "")).lower() in LABEL_OPS for o in operations):
             formats = ["svg", "pdf"]            # phase labels: editable-text vector copies by default
         try:
             notes = apply_ops(fig, operations, resolve=tb.p)
+            if mode == "image overlay (0-1 image fractions)":
+                _check_uncalibrated(fig)
             default = Path(p).stem + "_edited.png"
             out = tb.outp(output, default) if output else str(Path(p).with_name(default))
             if not out.lower().endswith((".png", ".jpg", ".jpeg")):
@@ -1073,7 +1151,7 @@ def register(tb) -> None:
         finally:
             plt.close(fig)
         return (f"{mode}: applied {len(operations)} operation(s); saved " + ", ".join(tb.rel(f) for f in files)
-                + ("\n" + "\n".join(notes) if notes else "")), [files[0]]
+                + cal_note + ("\n" + "\n".join(notes) if notes else "")), [files[0]]
 
     panel_schema = {"type": "object", "properties": {
         "operations": OPS, "row": {"type": "integer"}, "col": {"type": "integer"}, "rowspan": {"type": "integer"},
@@ -1113,6 +1191,34 @@ def register(tb) -> None:
             max(p.get("col", 0) + p.get("colspan", 1) for p in panels)]))[:2]
         if not positioned and rows * cols < n:
             raise ValueError(f"layout {rows}x{cols} has fewer cells than {n} panels")
+        # cells of every panel: explicit row/col (+span) first, then the panels without a position fill the free
+        # cells in reading order; overlapping explicit panels or more panels than cells are errors (never stack
+        # several axes in one cell silently)
+        cells, used = [None] * n, {}
+        for i, p in enumerate(panels):
+            if "row" in p or "col" in p:
+                r, c = int(p.get("row", 0)), int(p.get("col", 0))
+                rs, cs = int(p.get("rowspan", 1)), int(p.get("colspan", 1))
+                if r < 0 or c < 0 or r + rs > rows or c + cs > cols:
+                    raise ValueError(f"panel {i} at row {r}, col {c} (span {rs}x{cs}) is outside the {rows}x{cols} "
+                                     "layout")
+                for rr in range(r, r + rs):
+                    for cc in range(c, c + cs):
+                        if (rr, cc) in used:
+                            raise ValueError(f"panels {used[(rr, cc)]} and {i} both use cell row {rr}, col {cc}; "
+                                             "give each panel its own row/col, or omit row/col to fill free cells "
+                                             "automatically. (To draw several things in one panel, put all the "
+                                             "operations in ONE panel.)")
+                        used[(rr, cc)] = i
+                cells[i] = (r, c, rs, cs)
+        free = [(rr, cc) for rr in range(rows) for cc in range(cols) if (rr, cc) not in used]
+        auto = [i for i in range(n) if cells[i] is None]
+        if len(auto) > len(free):
+            raise ValueError(f"{n} panels do not fit the {rows}x{cols} layout: {len(auto)} panel(s) without row/col "
+                             f"but only {len(free)} free cell(s){' ' + str(free) if free else ''}. Enlarge layout or "
+                             "merge panels.")
+        for i, (rr, cc) in zip(auto, free):
+            cells[i] = (rr, cc, 1, 1)
         if style and style not in plt.style.available and style != "default":
             raise ValueError(f"unknown style {style!r}; available: {plt.style.available}")
         rcp = style_rc(preset, palette, font, rc)
@@ -1125,11 +1231,8 @@ def register(tb) -> None:
             gs = GridSpec(rows, cols, figure=fig, width_ratios=width_ratios, height_ratios=height_ratios)
             panel_axes = []
             for i, p in enumerate(panels):
-                if positioned:
-                    r, c = p.get("row", 0), p.get("col", 0)
-                    cell = gs[r:r + p.get("rowspan", 1), c:c + p.get("colspan", 1)]
-                else:
-                    cell = gs[i // cols, i % cols]
+                r, c, rs, cs = cells[i]
+                cell = gs[r:r + rs, c:c + cs]
                 proj = p.get("projection")
                 proj = None if proj in (None, "rectilinear") else proj
                 if proj == "triangular":
