@@ -585,7 +585,8 @@ def test_show_code_orientation(tb, tmp_path):
     _, imgs = call(tb, "map_phase_diagram", {**TERN, "composition_step": 0.05,
                                              "corners": {"left": "FE", "right": "CR", "top": "NI"}})
     script, art, out = run_script(tb, imgs[0], tmp_path, "tern")
-    assert "v.X('CR'): (0, 1, 0.05)" in script and "v.X('NI'): (0, 1, 0.05)" in script
+    # mapped in alphabetical order (Cr, Fe, Ni: X(Fe), X(Ni)) whatever the corners; drawn with x = X(Cr)
+    assert "v.X('FE'): (0, 1, 0.05)" in script and "v.X('NI'): (0, 1, 0.05)" in script
     assert {"Fe", "Cr", "Ni"} <= set(art["texts"]) and art["xlabel"] == "Mole fraction Cr"
     fig, ax = stored(imgs[0])
     gen = np.array([p for x, y, m, ls in art["lines"] if m in ("None", "") and len(x) > 2 for p in zip(x, y)])

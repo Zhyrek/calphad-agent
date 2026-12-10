@@ -408,8 +408,20 @@ def regions_from_lines(lines, invariants, recipe: Dict, db=None) -> Dict:
     return out
 
 
+def mapping_recipe(recipe: Dict) -> Dict:
+    """The recipe a diagram is mapped (and its mapping checked) in: a ternary with its elements in alphabetical
+    order, whatever the plotted corners.  pycalphad's TernaryStrategy traces different lines (and finds different
+    tie-triangles, some wrong) for different axis elements, so the corners may only change how the result is
+    drawn, never what is mapped."""
+    if recipe.get("kind") == "ternary" and list(recipe["elements"]) != sorted(recipe["elements"]):
+        return {**recipe, "elements": sorted(recipe["elements"])}
+    return recipe
+
+
 def mapping_conditions(recipe: Dict, step: float = 0.02, T_step: float = 10.0) -> Dict:
+    """pycalphad mapping conditions of a recipe (a ternary: in the alphabetical mapping order, mapping_recipe)."""
     from pycalphad import variables as v
+    recipe = mapping_recipe(recipe)
     els = recipe["elements"]
     conds = {v.P: float(recipe.get("P", 101325.0)), v.N: 1}
     if recipe["kind"] == "binary":
@@ -443,7 +455,8 @@ def map_lines(db, recipe: Dict, info: Dict[str, tuple], step: float = 0.02, T_st
     t0 = time.time()
     run = _run(strategy, time_limit, check)
     strategy._mc_seconds = run["seconds"]
-    rep = _check(strategy, db, recipe, mode=check if run["finished"] else "off", deadline=t0 + time_limit)
+    rep = _check(strategy, db, mapping_recipe(recipe), mode=check if run["finished"] else "off",
+                 deadline=t0 + time_limit)
     if report is not None:
         report.update(rep)
     return strategy_lines(strategy, db, recipe, info)
@@ -540,16 +553,12 @@ def key_at(db, recipe: Dict, info: Dict[str, tuple], x: float, y: float,
            pdens: Optional[int] = None) -> Optional[tuple]:
     """Stable phase set (a region key) at a plotted point, or None (outside the diagram / no result).  pdens: point
     sampling of the equilibrium (None: pycalphad's default)."""
-    from pycalphad import equilibrium
     els = recipe["elements"]
     fr = plot_to_fractions(recipe, x, y)
     if any(not (-1e-9 <= float(fr[e]) <= 1 + 1e-9) for e in els) or not np.isfinite(float(T_of_y(recipe, y))):
         return None
-    with warnings.catch_warnings():
-        warnings.simplefilter("ignore")
-        eq = equilibrium(db, sorted(els) + ["VA"], list(recipe["phases"]), conditions_at(recipe, x, y),
-                         **({"calc_opts": {"pdens": int(pdens)}} if pdens else {}))
-    return _keys_from_eq(eq, info)[0]
+    return grid_keys(db, sorted(els) + ["VA"], list(recipe["phases"]), conditions_at(recipe, x, y), info,
+                     **({"calc_opts": {"pdens": int(pdens)}} if pdens else {}))[0]
 
 
 def key_phases(key, phases: Sequence[str], info: Dict[str, tuple]) -> List[str]:
@@ -580,7 +589,10 @@ def lowest_key(db, recipe: Dict, info: Dict[str, tuple], x: float, y: float, key
         for pd in (int(pdens), 10 * int(pdens)):     # (a second composition set can need dense sampling)
             with warnings.catch_warnings():
                 warnings.simplefilter("ignore")
-                eq = equilibrium(db, comps, phs, conditions_at(recipe, x, y), calc_opts={"pdens": pd})
+                try:
+                    eq = equilibrium(db, comps, phs, conditions_at(recipe, x, y), calc_opts={"pdens": pd})
+                except ArithmeticError:     # (pycalphad's solver failing at this point)
+                    continue
             gm = float(np.squeeze(eq.GM.values))
             if _keys_from_eq(eq, info)[0] == k and np.isfinite(gm):
                 cand.append((gm, k))
@@ -589,6 +601,28 @@ def lowest_key(db, recipe: Dict, info: Dict[str, tuple], x: float, y: float, key
         return None
     g0 = min(g for g, _ in cand)
     return next(k for g, k in cand if g <= g0 + tol)
+
+
+def grid_keys(db, comps, phases, conds: Dict, info: Dict[str, tuple], **kw) -> List[Optional[tuple]]:
+    """Region keys (_keys_from_eq) of an equilibrium over a grid of conditions, flattened as pycalphad orders its
+    result (the conditions sorted by name, the first one varying slowest).  pycalphad's solver can fail at single
+    points (e.g. ZeroDivisionError at some compositions, depending on the hash seed); the grid is then split in
+    halves until the failing points are alone, and those get None instead of failing the whole grid."""
+    from pycalphad import equilibrium
+    try:
+        with warnings.catch_warnings():
+            warnings.simplefilter("ignore")
+            return _keys_from_eq(equilibrium(db, comps, phases, conds, **kw), info)
+    except ArithmeticError:
+        arr = [k for k in sorted(conds, key=str) if np.size(conds[k]) > 1]
+        if not arr:
+            return [None]
+        k = arr[0]
+        vals = np.atleast_1d(np.asarray(conds[k], float))
+        half = len(vals) // 2
+        return [key for part in (vals[:half], vals[half:])
+                for key in grid_keys(db, comps, phases, {**conds, k: part if len(part) > 1 else float(part[0])},
+                                     info, **kw)]
 
 
 def equilibrium_grid(db, recipe: Dict, info: Dict[str, tuple], xlim, ylim, n: Tuple[int, int] = (80, 60),
@@ -600,7 +634,7 @@ def equilibrium_grid(db, recipe: Dict, info: Dict[str, tuple], xlim, ylim, n: Tu
     kw = {"model": models, "phase_records": phase_records} if models is not None else {}
     if pdens:
         kw["calc_opts"] = {"pdens": int(pdens)}
-    from pycalphad import equilibrium, variables as v
+    from pycalphad import variables as v
     els = recipe["elements"]
     comps = sorted(els) + ["VA"]
     if recipe["kind"] == "binary":
@@ -609,10 +643,7 @@ def equilibrium_grid(db, recipe: Dict, info: Dict[str, tuple], xlim, ylim, n: Tu
         ys = ylim[0] + (np.arange(ny) + 0.5) / ny * (ylim[1] - ylim[0])
         Xb = np.clip(plot_to_fractions(recipe, xs)[els[1]], 1e-6, 1 - 1e-6)
         conds = {v.P: float(recipe.get("P", 101325.0)), v.N: 1, v.T: T_of_y(recipe, ys), v.X(els[1]): Xb}
-        with warnings.catch_warnings():
-            warnings.simplefilter("ignore")
-            eq = equilibrium(db, comps, list(recipe["phases"]), conds, **kw)
-        keys = _keys_from_eq(eq, info)                       # T major, then X
+        keys = grid_keys(db, comps, list(recipe["phases"]), conds, info, **kw)      # T major, then X
         pts = np.array([[x, y] for y in ys for x in xs], float)
     elif recipe["kind"] == "isopleth":
         nx, ny = int(n[0]), int(n[1])
@@ -625,26 +656,16 @@ def equilibrium_grid(db, recipe: Dict, info: Dict[str, tuple], xlim, ylim, n: Tu
         conds = {v.P: float(recipe.get("P", 101325.0)), v.N: 1, v.T: T_of_y(recipe, ys), v.X(a): xa[ok_x]}
         conds.update({v.X(e): float(val) for e, val in recipe["fixed"].items()})
         keys, pts = [], np.zeros((0, 2))
-        if len(xs):
-            with warnings.catch_warnings():
-                warnings.simplefilter("ignore")
-                eq = equilibrium(db, comps, list(recipe["phases"]), conds, **kw)
-            dims = [str(d) for d in eq.Phase.dims if str(d) != "vertex"]
-            flat = _keys_from_eq(eq, info)
-            idx = np.arange(len(flat)).reshape([eq.Phase.sizes[d] for d in dims])
-            idx = np.moveaxis(idx, [dims.index("T"), dims.index(f"X_{a}")], [0, 1]).reshape(len(ys), len(xs), -1)
-            keys = [flat[i] for i in idx[:, :, 0].ravel()]   # T major, then X
+        if len(xs):     # (conditions in name order: T before X, the fixed fractions are single values)
+            keys = grid_keys(db, comps, list(recipe["phases"]), conds, info, **kw)   # T major, then X
             pts = np.array([[x, y] for y in ys for x in xs], float)
     else:
         m = int(n[0])
         g = (np.arange(m) + 0.5) / m
         conds = {v.P: float(recipe.get("P", 101325.0)), v.N: 1, v.T: float(recipe["T_K"]),
                  v.X(els[1]): g, v.X(els[2]): g}
-        with warnings.catch_warnings():
-            warnings.simplefilter("ignore")
-            eq = equilibrium(db, comps, list(recipe["phases"]), conds, **kw)
-        order = [str(d)[2:] for d in eq.Phase.dims if str(d).startswith("X_")]   # condition dimension order
-        keys = _keys_from_eq(eq, info)
+        order = sorted(els[1:])                     # condition dimension order (pycalphad sorts them by name)
+        keys = grid_keys(db, comps, list(recipe["phases"]), conds, info, **kw)
         pts = []
         for a in g:
             for b in g:

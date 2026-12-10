@@ -66,8 +66,14 @@ _PALETTE = ["#1f77b4", "#ff7f0e", "#9467bd", "#8c564b", "#e377c2", "#bcbd22", "#
             "#bd9e39", "#ad494a", "#a55194", "#b35806", "#542788", "#01665e", "#8c510a", "#c51b7d"]
 
 
+_HASH_PALETTE = [c for c in _PALETTE + ["#6b6ecf", "#9c9ede", "#b5cf6b", "#e7ba52", "#e7969c", "#de9ed6",
+                                         "#cedb9c", "#7b9e3c", "#a6761d", "#1b9e77"]
+                 if c not in set(_FIXED_COLORS.values())]     # (a hashed phase never takes a named phase's colour)
+
+
 def phase_color(name: str, overrides: Optional[Dict[str, str]] = None) -> str:
-    """Deterministic colour for a phase name (miscibility-gap suffix '#2' ignored)."""
+    """Deterministic colour for a phase name (miscibility-gap suffix '#2' ignored); a phase without a fixed colour
+    gets one of _HASH_PALETTE, never the colour of LIQUID, FCC_A1, SIGMA ... (which share one plot with it)."""
     base = str(name).split("#")[0].upper()
     if overrides:
         ov = {k.upper(): val for k, val in overrides.items()}
@@ -75,7 +81,7 @@ def phase_color(name: str, overrides: Optional[Dict[str, str]] = None) -> str:
             return ov[base]
     if base in _FIXED_COLORS:
         return _FIXED_COLORS[base]
-    return _PALETTE[zlib.crc32(base.encode()) % len(_PALETTE)]
+    return _HASH_PALETTE[zlib.crc32(base.encode()) % len(_HASH_PALETTE)]
 
 
 def _legend(ax, names: Sequence[str], overrides=None, title=None, loc="center left"):
@@ -410,6 +416,28 @@ def _congruent_points(lines, els, is_liquid: Callable[[str], bool], dx: float = 
 # ---------------------------------------------------------------------------
 # map_phase_diagram
 # ---------------------------------------------------------------------------
+def _check_kind_args(n_els: int, tmin, tmax, temperature, vary, fixed) -> None:
+    """Arguments of different diagram kinds given together (binary T-x: tmin/tmax; ternary isotherm: temperature;
+    isopleth: vary + fixed + tmin/tmax): say which conflict, before the kind is inferred from them."""
+    iso = [k for k, val in (("vary", vary), ("fixed", fixed)) if val]
+    rng = [k for k, val in (("tmin", tmin), ("tmax", tmax)) if val is not None]
+    if n_els == 2 and iso:
+        raise ValueError(f"conflicting arguments: {' and '.join(iso)} (isopleth) given for a 2-element diagram - "
+                         f"a binary is a T-x diagram: give tmin/tmax (and right for the element on the x axis)"
+                         + ("; also drop temperature (ternary isotherm)" if temperature is not None else ""))
+    if temperature is not None and (rng or iso):
+        if n_els == 2:
+            raise ValueError(f"conflicting arguments: temperature (ternary isotherm) and {'/'.join(rng)} (binary "
+                             f"T-x) - a binary is a T-x diagram: drop temperature")
+        raise ValueError(f"conflicting arguments: temperature (ternary isotherm) and {'/'.join(rng + iso)} "
+                         f"({'isopleth' if iso else 'T range'}) - give temperature alone for an isotherm, or "
+                         f"vary + fixed + tmin/tmax for an isopleth")
+    if tmin is not None and tmax is not None and abs(float(tmax) - float(tmin)) < 1e-9:
+        raise ValueError(f"tmin and tmax are equal ({tmin:g}): a T-x diagram needs a temperature range "
+                         f"(tmin < tmax); for one temperature use calculate_equilibrium"
+                         + (" or a ternary isotherm (temperature)" if n_els == 3 else ""))
+
+
 @pcache.cached
 def map_phase_diagram(tdb: str, elements: Sequence[str], out_png: str, *, tmin: Optional[float] = None,
                       tmax: Optional[float] = None, temperature: Optional[float] = None,
@@ -457,6 +485,7 @@ def map_phase_diagram(tdb: str, elements: Sequence[str], out_png: str, *, tmin: 
 
     db = get_db(tdb)
     els = _check_elements(db, elements)
+    _check_kind_args(len(els), tmin, tmax, temperature, vary, fixed)
     fixed = {_el(k): float(val) for k, val in (fixed or {}).items()}
     if right is not None and fixed:               # isopleth: the x axis is the varying element
         if vary and _el(vary) != _el(right):
@@ -479,6 +508,8 @@ def map_phase_diagram(tdb: str, elements: Sequence[str], out_png: str, *, tmin: 
         els = binary_order(els, right)
     elif kind == "ternary":
         els = ternary_order(els, corners, right)
+    from .phase_regions import mapping_recipe
+    map_els = mapping_recipe({"kind": kind, "elements": els})["elements"]   # (a ternary: alphabetical)
     ph = _select_phases(db, els, phases, exclude_phases)
     comps = sorted(els) + ["VA"]
     masses = _masses(db, sorted(els)) if str(composition_unit).lower().startswith("weight") else None
@@ -496,11 +527,11 @@ def map_phase_diagram(tdb: str, elements: Sequence[str], out_png: str, *, tmin: 
         step = composition_step or 0.02
         conds[v.X(axis_el)] = (xr[0], xr[1], step)
         Strat = BinaryStrategy
-    elif kind == "ternary":
+    elif kind == "ternary":     # mapped (and checked) in alphabetical order: the corners only change the plot
         step = composition_step or 0.02
         conds[v.T] = _toK(temperature, temperature_unit)
-        conds[v.X(els[1])] = (0, 1, step)
-        conds[v.X(els[2])] = (0, 1, step)
+        conds[v.X(map_els[1])] = (0, 1, step)
+        conds[v.X(map_els[2])] = (0, 1, step)
         Strat = TernaryStrategy
     else:
         if not vary or not fixed:
@@ -540,8 +571,8 @@ def map_phase_diagram(tdb: str, elements: Sequence[str], out_png: str, *, tmin: 
         strategy = Strat(db, comps, ph, conds)
     check = None
     if kind in ("binary", "ternary") and not mu_el:     # isopleths and T-MU diagrams: not checked
-        check = mc.map_and_check(strategy, db, _recipe("", kind, els, ph, pressure, conds, U, temperature_unit, True,
-                                                       xr, composition_step or 0.02, temperature_step),
+        check = mc.map_and_check(strategy, db, _recipe("", kind, map_els, ph, pressure, conds, U, temperature_unit,
+                                                       True, xr, composition_step or 0.02, temperature_step),
                                  check_mapping, float(time_limit_s), mc.grid_size(kind, label_regions, check_mapping))
         run = check.pop("run")
     else:
@@ -623,20 +654,21 @@ def map_phase_diagram(tdb: str, elements: Sequence[str], out_png: str, *, tmin: 
                     found["regions_before"] = [{k: val for k, val in u.items() if k != "seeds"} for u in before]
                 iso["check"]["retraced"] = found
                 iso["check"]["text"] = _iso_text(iso, U)
-        _plot_isopleth(ax, res, phase_colors, style)
+        not_drawn = {b["line"] for b in iso["check"].get("not_boundaries", [])} if iso is not None else set()
+        drawn = {**res, "lines": [ln for i, ln in enumerate(res["lines"]) if i not in not_drawn]}
+        _plot_isopleth(ax, drawn, phase_colors, style)     # (a ZPF line that is no phase boundary: not drawn)
         if shaded and iso is not None:
             ds.fill_regions(ax, iso["regions"]["polygons"])
     if not shaded:
         _legend(ax, sorted(res["phases_found"]), phase_colors, title=legend_title)
     elif mu_el or (kind == "isopleth" and not label_regions):   # no region labels: name each line on the line
-        _shaded_line_labels(ax, res, kind, els, mu_el, phase_labels)
+        _shaded_line_labels(ax, drawn if kind == "isopleth" else res, kind, els, mu_el, phase_labels)
     if kind == "ternary":
         Tk = conds[v.T]
         default_title = f"{system}   {Tk - KELVIN:.0f} °C ({Tk:.0f} K)"
     elif kind == "isopleth":
-        default_title = f"{system} isopleth, " + ", ".join(
-            f"{'w' if U.weight else 'x'}({_cap(k)})={val:g}" for k, val in fixed.items()) + \
-            (" (mole fractions)" if U.weight else "")
+        default_title = f"{system} isopleth, " + ", ".join(     # (fixed: mole fractions, whatever the axis unit)
+            f"x({_cap(k)})={val:g}" for k, val in fixed.items())
     else:
         default_title = system
     if not run["finished"]:
@@ -661,7 +693,7 @@ def map_phase_diagram(tdb: str, elements: Sequence[str], out_png: str, *, tmin: 
                                "invariant_types": {inv["T_K"]: inv.get("type", "") for inv in res["invariants"]},
                                "style": style}
         from .region_labels import GRID_N
-        grid = mc.reuse_grid(check, ax.get_xlim(), ax.get_ylim(), GRID_N[kind], rename_disordered)
+        grid = mc.reuse_grid(check, ax.get_xlim(), ax.get_ylim(), GRID_N[kind], rename_disordered, els)
         if grid is not None:    # the mapping check's equilibrium grid: the region labels use it too
             ax._calphad_diagram.update(grid=grid, grid_lim=[list(ax.get_xlim()), list(ax.get_ylim())])
     if label_regions:
@@ -714,6 +746,12 @@ def map_phase_diagram(tdb: str, elements: Sequence[str], out_png: str, *, tmin: 
         head += "\n" + check["text"]
     elif iso is not None and check_mapping != "off":
         head += "\n" + iso["check"]["text"]
+    elif check_mapping == "off" and kind != "isopleth" and not mu_el:
+        head += ("\nmapping check: off (check_mapping=\"off\": pycalphad's lines as traced, unchecked - metastable "
+                 "traces are not trimmed; \"auto\" checks them)")
+    susp = _suspicious(res, els, kind, U) if kind != "isopleth" and not mu_el else []
+    if susp:
+        rest += "\nSuspicious (check the database):\n" + "\n".join("  " + t for t in susp)
     summary["text"] = head + "\n" + o_text + "\n" + rest + (("\n" + labels["text"]) if labels is not None else "")
     return summary
 
@@ -1080,6 +1118,52 @@ def _plot_isopleth(ax, res, colors, style="color"):
         s = inv["_seg_plot"]
         if len(s) >= 2:
             ax.plot([min(s), max(s)], [U.T(inv["T_K"])] * 2, color=INVARIANT_COLOR, lw=1.1, zorder=2.5)
+
+
+def _suspicious(res: Dict, els: Sequence[str], kind: str, U: _Units) -> List[str]:
+    """Findings worth a look in a mapped binary / ternary (text only): two differently named phases coexisting at
+    nearly the same composition (two descriptions of one phase, e.g. SIGMA and HIGH_SIGMA in one database), and a
+    narrow miscibility gap of one phase (FCC_A1 + FCC_A1#2 a few hundredths apart: often an artefact of a magnetic
+    or ordering term)."""
+    def base(n):
+        return str(n).split("#")[0]
+
+    def sep(Xa, Xb):
+        return max(abs(float(Xa[e]) - float(Xb[e])) for e in els)
+
+    def T_text(tk):
+        return f"{U.T(tk):.0f} {'°C' if U.tC else 'K'}"
+    out, seen = [], set()
+    where = "tie-triangle" if kind == "ternary" else "invariant"
+    for inv in res["invariants"]:
+        C = inv["compositions"]
+        for a, b in itertools.combinations(inv["phases"], 2):
+            d = sep(C[a], C[b])
+            pair = tuple(sorted((base(a), base(b))))
+            if d < 2e-3 and pair[0] != pair[1] and pair not in seen:
+                seen.add(pair)
+                at = f" at {T_text(inv['T_K'])}" if kind == "binary" else ""
+                out.append(f"{a} and {b} coexist at nearly the same composition (within {d:.1g}) in the "
+                           f"{' + '.join(inv['phases'])} {where}{at}: probably two descriptions of one phase in the "
+                           f"database - map again with one of them in exclude_phases")
+    for ln in res["lines"]:
+        if len(ln["phases"]) != 2 or not ln["points"]:
+            continue
+        a, b = ln["phases"]
+        seps = [sep(p["phases"][0][1], p["phases"][1][1]) for p in ln["points"]]
+        pair = tuple(sorted((base(a), base(b))))
+        if pair[0] != pair[1] and max(seps) < 2e-3 and pair not in seen:
+            seen.add(pair)
+            out.append(f"{a} + {b}: two phases at nearly the same composition along the whole boundary (within "
+                       f"{max(seps):.1g}): probably two descriptions of one phase - exclude one to check")
+        elif pair[0] == pair[1] and max(seps) < 0.2 and ("gap",) + pair not in seen:
+            seen.add(("gap",) + pair)
+            Ts = [p["T"] for p in ln["points"]]
+            span = f", {T_text(min(Ts))}–{T_text(max(Ts))}" if kind == "binary" else ""
+            out.append(f"{a} + {b}: narrow miscibility gap of {pair[0]} (compositions at most {max(seps):.2f} "
+                       f"apart{span}) - check it is physical: magnetic or ordering terms can produce a spurious "
+                       f"gap (and the invariants it ends on)")
+    return out
 
 
 def _map_text(summary: Dict, U: _Units) -> str:

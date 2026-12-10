@@ -897,11 +897,25 @@ def _query(source: str, counts: Dict[str, float], timeout: float) -> List[Dict[s
     raise ValueError(f"unknown structure source {source!r}")
 
 
+IMPLAUSIBLE_H = 0.1         # eV/atom: an ICSD-tagged structure this far above the elements (or the OQMD hull) is
+                            # not the stable compound a CALPHAD phase describes (CrNi2: an ICSD-tagged MgCu2-type at
+                            # +0.18 eV/atom, while the real MoPt2-type oI6 is the ground state)
+
+
+def _plausible(g: Dict[str, Any]) -> bool:
+    """A reported (ICSD) structure that can be a stable compound: formation energy below IMPLAUSIBLE_H and (OQMD)
+    within IMPLAUSIBLE_H of the convex hull, as far as known."""
+    h, stab = g.get("H"), g.get("stability")
+    return (h is None or h < IMPLAUSIBLE_H) and (stab is None or stab < IMPLAUSIBLE_H)
+
+
 def _pick(groups: List[Dict[str, Any]], counts: Dict[str, float]) -> Dict[str, Any]:
     """The answer of one source: among the experimentally reported structures (ICSD) the lowest formation energy
-    (the most-reported one if no energy is known); computed-only structures when nothing is reported."""
+    (the most-reported one if no energy is known); computed-only structures when nothing is reported.  A reported
+    structure far above the elements or the hull (_plausible) counts as computed only: an ICSD tag on a
+    hypothetical or high-pressure entry must not name the stable phase."""
     rows = [(g, group_structure(g, counts)) for g in groups]
-    observed = [r for r in rows if r[0].get("n_icsd")]
+    observed = [r for r in rows if r[0].get("n_icsd") and _plausible(r[0])]
     pool = observed or rows
     with_h = [r for r in pool if r[0].get("H") is not None]
     best = (min(with_h, key=lambda r: r[0]["H"]) if with_h else
