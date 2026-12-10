@@ -22,6 +22,7 @@ from pathlib import Path
 from typing import Any, Callable, Dict, List, Tuple
 
 from .codegen import Ctx, generator
+from .phase_regions import disordered_name_source
 
 _REBUILD = r'''
 def merge_step(k, a, b, step):
@@ -104,9 +105,7 @@ if RUN_VALIDATION:
             n_sub = len(ph.sublattices) - (len(db.phases[dis].sublattices) - 1)
             if n_sub < 2:
                 continue
-            a, _, b = dis.partition("_")
-            if f"{b}_{a}" in db.phases:
-                dis = f"{b}_{a}"
+            dis = disordered_name(db, dis, phases)
             mod = Model(db, comps, name)
             info[name] = (dis, n_sub, {(int(y.sublattice_index), str(y.species.name)): j
                                        for j, y in enumerate(mod.site_fractions)})
@@ -216,7 +215,9 @@ def cells(state: Dict[str, Any], src: Callable[[str], str], ctx: Ctx) -> List[Tu
     return [("rebuild the combined database (calphad_tools' TDB parser and merge planner copied in"
              + ("; the 'extend' decisions through calphad_tools.harmonize)" if ext else ")"),
              helpers + consts + _REBUILD, not ext),
-            ("equilibrium-grid agreement and property spot check (pycalphad)", grid + _GRIDS, True),
+            ("equilibrium-grid agreement and property spot check (pycalphad)",
+             grid + _GRIDS.replace("    def disorder_labels(", disordered_name_source("    ")
+                                   + "    def disorder_labels(", 1), True),
             ("validation overlays, invariants and verdicts", _CT_VALIDATION, False)]
 
 

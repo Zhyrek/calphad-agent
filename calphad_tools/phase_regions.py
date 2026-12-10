@@ -47,6 +47,46 @@ def key_of(names: Sequence[str]) -> Tuple[str, ...]:
     return tuple(sorted(base_name(n) for n in names))
 
 
+def same_description(db, a, b):
+    """True if phases ``a`` and ``b`` of a pycalphad Database have the same site ratios and describe alike what both
+    can hold: every parameter they share is equal, and neither has a parameter the other could have but lacks
+    (e.g. FCC_A1 and A1_FCC, the disordered part of L12_FCC, in a file that describes both alike; A2_BCC's extra
+    vacancy terms on its first sublattice, which BCC_A2 cannot hold, do not count)."""
+    def params(name):
+        return {(p["parameter_type"], p["parameter_order"],
+                 tuple(tuple(sorted(str(getattr(s, "name", s)) for s in subl)) for subl in p["constituent_array"])):
+                str(p["parameter"]) for p in db._parameters.all() if p["phase_name"] == name}
+
+    def holds(name, key):
+        cons = [{str(getattr(s, "name", s)) for s in subl} for subl in db.phases[name].constituents]
+        return len(cons) == len(key[2]) and all(s in c or s == "*" for c, sl in zip(cons, key[2]) for s in sl)
+    if list(db.phases[a].sublattices) != list(db.phases[b].sublattices):
+        return False
+    pa, pb = params(a), params(b)
+    return all(pa[k] == pb[k] for k in set(pa) & set(pb)) and \
+        not any(holds(b, k) for k in set(pa) - set(pb)) and not any(holds(a, k) for k in set(pb) - set(pa))
+
+
+def disordered_name(db, dis, calculated):
+    """Name for the disordered state of an ordered phase whose disordered part is ``dis``: the standalone phase
+    with the swapped name (A1_FCC -> FCC_A1, A2_BCC -> BCC_A2) if the database has it - unless that phase is also
+    calculated (``calculated``) and described differently from ``dis``: then ``dis``, so a state of the ordered
+    phase's model is never shown under the name of another model."""
+    m = re.fullmatch(r"([A-Z]\d+)_([A-Z]+)", dis)
+    alt = f"{m.group(2)}_{m.group(1)}" if m else None
+    if alt and alt in db.phases and (alt not in calculated or same_description(db, dis, alt)):
+        return alt
+    return dis
+
+
+def disordered_name_source(indent: str = "") -> str:
+    """Source of same_description and disordered_name, for show_code scripts (standard library + pycalphad)."""
+    import inspect
+    import textwrap
+    src = inspect.getsource(same_description) + "\n\n" + inspect.getsource(disordered_name) + "\n\n"
+    return textwrap.indent(src, indent)
+
+
 def ordered_info(db, comps, phases, models=None) -> Dict[str, tuple]:
     """Ordered phase -> (disordered name, number of ordered sublattices, {(sublattice, species): dof index})."""
     out = {}
@@ -60,9 +100,7 @@ def ordered_info(db, comps, phases, models=None) -> Dict[str, tuple]:
         n_sub = len(db.phases[name].sublattices) - (len(db.phases[dis].sublattices) - 1)
         if n_sub < 2:
             continue
-        m = re.fullmatch(r"([A-Z]\d+)_([A-Z]+)", dis)       # A1_FCC -> FCC_A1 if that phase also exists
-        if m and f"{m.group(2)}_{m.group(1)}" in db.phases:
-            dis = f"{m.group(2)}_{m.group(1)}"
+        dis = disordered_name(db, dis, phases)              # A1_FCC -> FCC_A1 if that phase exists (and, when              # calculated too, is described alike)
         mod = (models or {}).get(name)
         if mod is None:
             from pycalphad import Model

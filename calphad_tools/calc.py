@@ -198,9 +198,8 @@ def _disorder_info(db, comps, phases, tol: float = 1e-4):
         n_sub = len(db.phases[name].sublattices) - (len(db.phases[dis].sublattices) - 1)
         if n_sub < 2:
             continue
-        m = re.fullmatch(r"([A-Z]\d+)_([A-Z]+)", dis)       # A1_FCC -> FCC_A1 if that phase also exists
-        if m and f"{m.group(2)}_{m.group(1)}" in db.phases:
-            dis = f"{m.group(2)}_{m.group(1)}"
+        from .phase_regions import disordered_name               # A1_FCC -> FCC_A1 if that phase exists (and, when
+        dis = disordered_name(db, dis, phases)              # calculated too, is described alike)
         try:
             sf = Model(db, comps, name).site_fractions
         except Exception:  # noqa: BLE001 - keep the raw name
@@ -241,9 +240,16 @@ def equilibrium_table(tdb: str, elements: Sequence[str], conditions: Dict, unit:
             raise ValueError(f"phases {bad} are not available for {els} in this database"
                              + (f" ({hint})" if hint else "") + f"; available: {avail}")
         ph = want
-    else:
-        ph = avail
+        rejected = []
+    else:                       # the phases the TDB rejects by default (DEFAULT_COMMAND REJECT_PHASE) left out
+        from .diagrams import rejected_phases
+        rejected = [p for p in avail if p in set(rejected_phases(db))]
+        ph = [p for p in avail if p not in rejected] or avail
     conds, notes = resolve_conditions(els, conditions, unit, db)
+    if rejected and ph is not avail:
+        notes.append(f"left out {', '.join(rejected)}: the TDB rejects {'it' if len(rejected) == 1 else 'them'} by "
+                     f"default (DEFAULT_COMMAND REJECT_PHASE, as Thermo-Calc does); give `phases` to include "
+                     f"{'it' if len(rejected) == 1 else 'them'}")
     n_pts = int(np.prod([len(np.atleast_1d(x)) for x in conds.values()]))
     if n_pts > max_points:
         raise ValueError(f"{n_pts} condition points requested; limit is {max_points}. Use a plot tool for maps.")

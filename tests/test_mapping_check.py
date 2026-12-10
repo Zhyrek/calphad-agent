@@ -183,7 +183,9 @@ def test_check_off_is_raw_pycalphad(tb):
     from calphad_tools.mapping_tools import _select_phases
     text, _ = call(tb, "map_phase_diagram", {"tdb": "FeNi-00Ans-2SL.tdb", "elements": ["FE", "NI"], "tmin": 573,
                                              "tmax": 1973, "output_prefix": "feni_off", "formats": [],
-                                             "check_mapping": "off", "label_regions": False})
+                                             "check_mapping": "off", "label_regions": False,
+                                             # FCC_A1 (rejected by the TDB by default) included, as pycalphad does
+                                             "phases": ["BCC_A2", "FCC_A1", "HCP_A3", "L12_FCC", "LIQUID"]})
     assert "mapping check" not in text
     summ = json.loads((Path(tb.out) / "feni_off.json").read_text())
     assert summ["mapping_check"]["mode"] == "off"
@@ -205,9 +207,12 @@ def test_check_off_is_raw_pycalphad(tb):
 ALCRNI = r'''
 import json, sys, warnings
 warnings.filterwarnings("ignore")
+from calphad_tools.calc import get_db
+from calphad_tools.diagrams import phases_for
 from calphad_tools.mapping_tools import map_phase_diagram
+# every phase, GAS (rejected by the TDB by default) included: the traces this test pins were mapped with it
 r = map_phase_diagram(sys.argv[1], ["AL", "CR", "NI"], sys.argv[2], temperature=1200, temperature_unit="C",
-                      formats=[], check_mapping=sys.argv[3])
+                      formats=[], check_mapping=sys.argv[3], phases=phases_for(get_db(sys.argv[1]), ["AL", "CR", "NI"]))
 print(json.dumps({"text": r["text"], "files": r["files"]}))
 '''
 

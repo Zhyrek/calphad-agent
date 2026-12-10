@@ -236,6 +236,17 @@ def _examples(items: Sequence[str], n: int = 3) -> str:
 
 
 # =============================================================================================== stages
+def _ser_h_s(segs) -> Tuple[float, float]:
+    """(H, S) at 298.15 K of an element's reference-phase Gibbs energy: SER needs H = 0 and S > 0 (absolute
+    entropy); a lattice stability with one phase = 0 (Kaufman) has S = 0."""
+    try:
+        g = ts.evaluate(segs, [298.15, 298.65])[0]
+        S = -(g[1] - g[0]) / 0.5
+        return float(g[0] + 298.15 * S) + 0.0, float(S) + 0.0
+    except Exception:  # noqa: BLE001 - not evaluable: no claim
+        return math.nan, math.nan
+
+
 def _stage1(VA: ts.StageView, VB: ts.StageView, shared, unary_spec, allow_download, rtol) -> Tuple[Stage, str, Any]:
     rows, diffs, notes = [], [], []
     for el in shared:
@@ -251,6 +262,10 @@ def _stage1(VA: ts.StageView, VB: ts.StageView, shared, unary_spec, allow_downlo
         ok, d, t = ts.compare_segs(sa.segs, sb.segs, rtol, 1e-2, ts.STAGE_GRID)
         row.update({"status": "equal" if ok else "differs", "max |Δ| (J/mol)": d, "T at max (K)": t,
                     "_segs": (sa.segs, sb.segs)})
+        for side, seg in (("A", sa.segs), ("B", sb.segs)):
+            H, S = _ser_h_s(seg)
+            if math.isfinite(S) and S <= 1.0:       # as check_tdb's unary/non_ser_reference
+                row[f"{side} not SER"] = f"H(298.15) = {H:.4g} J/mol, S(298.15) = {S:.3g} J/mol/K"
         if ea and eb and ea.ref_phase.upper() != eb.ref_phase.upper():
             notes.append(f"{_cap(el)} ELEMENT reference phase {ea.ref_phase} (A) vs {eb.ref_phase} (B)")
         rows.append(row)
@@ -282,6 +297,13 @@ def _stage1(VA: ts.StageView, VB: ts.StageView, shared, unary_spec, allow_downlo
     else:
         parts = []
         for r in diffs:
+            nonser = [s for s in ("A", "B") if r.get(f"{s} not SER")]
+            if nonser:      # not a difference of two unaries: a different reference state - numbers meaningless
+                parts.append(f"SER of {_cap(r['element'])}: " + " and ".join(
+                    f"{s} ({r[f'{s} reference']}) is not SER-referenced ({r[f'{s} not SER']}; SER needs H = 0, "
+                    f"S > 0)" for s in nonser) + f" - re-reference {' and '.join(nonser)} first; the energy "
+                    f"differences of {'its' if len(nonser) == 1 else 'their'} parameters are not meaningful")
+                continue
             w = (f"SER of {_cap(r['element'])} ({r['A reference']} / {r['B reference']}) differs by up to "
                  f"{ts.fmt_energy(r['max |Δ| (J/mol)'])} at {r['T at max (K)']:.0f} K")
             u = r.get("unary50")
@@ -302,7 +324,12 @@ def _stage1(VA: ts.StageView, VB: ts.StageView, shared, unary_spec, allow_downlo
         line += "; " + "; ".join(notes)
     if diffs and unary_note and V50 is None:
         line += f" [{unary_note}]"
-    return Stage(1, "SGTE unaries", verdict, line, rows), unary_note, V50
+    warns = []
+    for s in ("A", "B"):
+        els = [_cap(r["element"]) for r in rows if r.get(f"{s} not SER")]
+        if els:
+            warns.append(f"{s} is not SER-referenced ({', '.join(els)}): re-reference it before comparing or merging")
+    return Stage(1, "SGTE unaries", verdict, line, rows, warns), unary_note, V50
 
 
 def _compare_rows(VA, VB, keys, rtol, V50=None) -> List[Dict[str, Any]]:

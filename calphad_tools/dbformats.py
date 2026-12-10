@@ -13,7 +13,7 @@ from __future__ import annotations
 
 import warnings
 from pathlib import Path
-from typing import Dict, Optional, Sequence
+from typing import Dict, List, Optional, Sequence
 
 import numpy as np
 
@@ -112,6 +112,24 @@ def export_verified(src_db, db, out_path: str, dialect: str, groupby: str = "sub
     return info
 
 
+def carry_over(src: str, out_path: str, renames: Optional[Dict] = None, header: bool = True) -> Dict:
+    """REJECT_PHASE and header comments the TDB writer drops, written back (tdb_dialect.carry_over)."""
+    return tdb_dialect.carry_over(src, out_path, renames, header)
+
+
+def carry_over_text(co: Dict) -> List[str]:
+    """Report lines for :func:`carry_over`."""
+    L = []
+    if co.get("rejected"):
+        L.append(f"kept the source's DEFAULT_COMMAND REJECT_PHASE {' '.join(co['rejected'])} (pycalphad ignores it; "
+                 f"Thermo-Calc / OpenCalphad leave these phases out)")
+    if co.get("rejected_dropped"):
+        L.append(f"REJECT_PHASE of phases not written dropped: {', '.join(co['rejected_dropped'])}")
+    if co.get("header_lines"):
+        L.append(f"source header comments kept ({co['header_lines']} lines)")
+    return L
+
+
 def convert_database(src: str, out_path: str, dialect: str = "pycalphad", groupby: str = "subsystem") -> Dict:
     from .calc import get_db
     db = get_db(src)
@@ -120,6 +138,7 @@ def convert_database(src: str, out_path: str, dialect: str = "pycalphad", groupb
         raise ValueError(f"nothing to write: every phase of {Path(src).name} uses a model TDB cannot express "
                          f"({rep['dropped_phases']})")
     info = export_verified(db, compat, out_path, dialect, groupby)
+    info["carried_over"] = carry_over(src, out_path, info.get("renames"))
     info.update(source=src, source_format="ChemSage .dat" if Path(src).suffix.lower() == ".dat" else "TDB",
                 phases_written=sorted(compat.phases), dropped_phases=rep["dropped_phases"],
                 dropped_parameters=rep["dropped_parameters"], notes=rep["notes"])
@@ -146,6 +165,7 @@ def report_text(info: Dict, rel=lambda p: p) -> str:
     for kind, m in info.get("renames", {}).items():
         lines.append(f"renamed {kind} ({len(m)}): " + ", ".join(f"{a} -> {b}" for a, b in sorted(m.items())))
     lines += [f"note: {n}" for n in info.get("notes", [])]
+    lines += carry_over_text(info.get("carried_over") or {})
     v = info.get("violations") or []
     lines.append(f"{info['dialect']} limits: " + ("all met" if not v else f"{len(v)} problem(s): " + "; ".join(v[:5])))
     sf = info.get("syntax_findings") or []
@@ -183,7 +203,8 @@ def register(tb) -> None:
             "Convert a ChemSage/FactSage .dat (or a TDB) to a TDB file in a dialect (pycalphad | thermocalc | "
             "opencalphad), reporting what TDB cannot express (quasichemical MQMQA/SUBQ/SUBG phases, Kohler-Toop "
             "QKTO terms: dropped) and renamed names; the file is reloaded and each phase's GM compared with the "
-            "source. Calculation tools already accept .dat directly.",
+            "source. DEFAULT_COMMAND REJECT_PHASE and the source's header comments are kept. Calculation tools "
+            "already accept .dat directly.",
             {"source": {"type": "string"}, "output_tdb": {"type": "string"},
              "dialect": {"type": "string", "enum": sorted(tdb_dialect.DIALECTS)},
              "groupby": {"type": "string", "enum": ["subsystem", "phase"]}},

@@ -1741,9 +1741,8 @@ def disorder_labels(db, comps, phases) -> Dict[str, Tuple[str, int, Dict[Tuple[i
         n_sub = len(ph.sublattices) - (len(db.phases[dis].sublattices) - 1)
         if n_sub < 2:
             continue
-        m = re.fullmatch(r"([A-Z]\d+)_([A-Z]+)", dis)
-        if m and f"{m.group(2)}_{m.group(1)}" in db.phases:
-            dis = f"{m.group(2)}_{m.group(1)}"
+        from .phase_regions import disordered_name
+        dis = disordered_name(db, dis, phases)
         try:
             mod = Model(db, comps, name)
         except Exception:  # noqa: BLE001 - keep the plain name
@@ -1777,7 +1776,7 @@ def grid_task(tdb: str, elements: Sequence[str], out_json: str, T_c: Optional[fl
     db = get_db(tdb)
     els = [e.upper() for e in elements]
     comps = sorted(els) + ["VA"]
-    phases = phases_for(db, els)
+    phases = phases_for(db, els)        # every phase, REJECT_PHASE ignored, as the validation maps (staged_merge._task)
     out: Dict[str, Any] = {"tdb": str(tdb), "elements": els, "T_c": T_c, "phases": phases}
 
     def sets(eq, dims):
@@ -1842,7 +1841,7 @@ def grid_task(tdb: str, elements: Sequence[str], out_json: str, T_c: Optional[fl
 def _grid_key(tdb: str, item, g: Dict) -> str:
     h = hashlib.sha256(_content(tdb).encode())
     h.update(json.dumps([list(item.elements), item.T_c, g], sort_keys=True).encode())
-    h.update(b"combine-grid-2")
+    h.update(b"combine-grid-3")
     return h.hexdigest()
 
 
@@ -2256,11 +2255,13 @@ def validate(state: Dict[str, Any], final: str, *, n_workers=None, lint: bool = 
                             "boundary": bd, "boundary_unmatched": bun, "n_inv": len(inv)})
                 if un or dT > TOL_T or dx > TOL_X:
                     diag_ok = False
-                    why_not.append(f"invariants: max ΔT {dT:.2f} K, Δx {dx:.4f}, {un} appeared/disappeared")
+                    why_not.append(f"invariants: matched ones max ΔT {dT:.2f} K, Δx {dx:.4f}; {un} appeared/"
+                                   f"disappeared")
                 if bun or bd > TOL_B:
-                    diag_ok = False
-                    why_not.append(f"boundaries: max distance {bd:.4f}" + (f", {bun} boundary set(s) in one "
-                                                                           f"diagram only" if bun else ""))
+                    diag_ok = False         # first: a boundary shift is what a moved field (gamma loop) shows
+                    why_not.insert(0, f"boundaries moved up to {bd:.3f} (mole fraction"
+                                      + ("" if it.T_c is not None else f"; T counted as T/{T_SCALE:g} K") + ")"
+                                      + (f", {bun} boundary set(s) in one diagram only" if bun else ""))
             else:
                 diag_ok = False
                 why_not.append("diagram not compared: " + clip(str(sm.get("error") or fm.get("error") or "?"), 80))
@@ -2271,8 +2272,9 @@ def validate(state: Dict[str, Any], final: str, *, n_workers=None, lint: bool = 
                 nan_s = int(sg["data"].get("nan", 0))
                 row.update({"grid": frac, "grid_n": n, "grid_examples": ex, "grid_nan_F": nan_f, "grid_nan_S": nan_s})
                 if not (frac >= TOL_GRID):
-                    diag_ok = False
-                    why_not.append(f"grid: {100 * frac:.1f} % of {n} points agree")
+                    diag_ok = False         # (an area measure: the share of the diagram whose stable phases differ)
+                    why_not.insert(1 if why_not and why_not[0].startswith("boundaries") else 0,
+                                   f"grid: stable phases differ at {100 * (1 - frac):.1f} % of {n} points")
                 if nan_f > nan_s:
                     diag_ok = False
                     bad = [p for p in fg["data"]["points"] if p["nan"]]

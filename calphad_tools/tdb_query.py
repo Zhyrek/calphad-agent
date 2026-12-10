@@ -836,10 +836,11 @@ def parse_symbol(name: str) -> Optional[Tuple[str, str, str]]:
 
 def default_search_paths(workdir: Path) -> List[str]:
     from .compatibility import default_cache_dir
-    out = [str(workdir)]
+    out = []          # source databases first (tdbs/), then the rest of the workdir (outputs, copies)
     for extra in (workdir / "tdbs", workdir / "examples" / "tdbs"):
         if extra.is_dir():
             out.append(str(extra))
+    out.append(str(workdir))
     cache = default_cache_dir()
     if cache.is_dir():
         out.append(str(cache))
@@ -1063,8 +1064,14 @@ def resolve_text(r: Dict[str, Any], rel=lambda p: p, max_rows: int = 10) -> str:
     nm = r["name"]
     T.add(f"{nm}: defined in {len(r['defined'])} place(s), referenced {len(r['referenced'])} time(s) "
           f"({r['files_searched']} files searched)")
-    for d in r["defined"][:max_rows]:
+    groups: Dict[str, List[Dict[str, Any]]] = {}       # each distinct definition first, then the copies
+    for d in r["defined"]:
+        groups.setdefault(re.sub(r"\s+", "", d["expression"]) + "|" + str(d["T_ranges"]), []).append(d)
+    shown = [ds[0] for ds in groups.values()] + [d for ds in groups.values() for d in ds[1:]]
+    for d in shown[:max_rows]:
         T.add(f"  DEFINED {rel(d['file'])}:{d['line']} [{d['T_ranges']}] {_cut(d['expression'], 110)}")
+    if len(shown) > max_rows:
+        T.add(f"  ... {len(shown) - max_rows} more definition(s) ({len(groups)} distinct in all)")
     for x in r["referenced"][:max_rows]:
         T.add(f"  used by {x['by']} at {rel(x['file'])}:{x['line']}"
               + ("" if x["defined_in_same_file"] else " (NOT defined in that file)")

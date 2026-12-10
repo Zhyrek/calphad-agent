@@ -98,8 +98,9 @@ def _resolve_phases(db, els, phases=None, exclude_phases=None) -> List[str]:
             raise ValueError(f"phase(s) {not_here} cannot form from elements {els} (no suitable constituents); "
                              f"available: {avail}")
         ph = want
-    else:
-        ph = list(avail)
+    else:               # as calculate_equilibrium / map_phase_diagram: not the phases the TDB rejects by default
+        from .diagrams import rejected_phases
+        ph = [p for p in avail if p not in set(rejected_phases(db))] or list(avail)
     if exclude_phases:
         ex = {p.upper() for p in exclude_phases}
         bad = [p for p in ex if p not in db.phases]

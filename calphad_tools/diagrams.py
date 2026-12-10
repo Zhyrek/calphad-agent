@@ -47,11 +47,45 @@ def db_elements(db) -> List[str]:
     return sorted(str(e) for e in db.elements if str(e) not in ("VA", "/-"))
 
 
-def phases_for(db, elements: Sequence[str], include=None, exclude=None) -> List[str]:
-    """Phases that can form in the given subsystem (pycalphad filter)."""
+def default_rejected_phases(text: str) -> List[str]:
+    """Phases a TDB's DEFAULT_COMMAND REJECT_PHASE lines reject (tdb_dialect.default_rejected_phases)."""
+    from .tdb_dialect import default_rejected_phases as rejected
+    return rejected(text)
+
+
+def mark_rejected(db, path: str):
+    """Record on a pycalphad Database the phases its TDB file rejects by default (see rejected_phases)."""
+    try:
+        if not str(path).lower().endswith(".dat"):
+            db.calphad_rejected_phases = tuple(default_rejected_phases(
+                Path(path).read_text(encoding="utf-8", errors="replace")))
+    except (OSError, AttributeError):
+        pass
+    return db
+
+
+def rejected_phases(db) -> List[str]:
+    """Phases the Database's TDB rejects by DEFAULT_COMMAND REJECT_PHASE (recorded when loaded through pcache)."""
+    return list(getattr(db, "calphad_rejected_phases", ()) or ())
+
+
+from .phase_regions import disordered_name, disordered_name_source, same_description  # noqa: E402,F401
+
+
+def phases_for(db, elements: Sequence[str], include=None, exclude=None, reject: bool = False) -> List[str]:
+    """Phases that can form in the given subsystem (pycalphad filter).  ``reject``: leave out the phases the TDB
+    rejects by default (DEFAULT_COMMAND REJECT_PHASE, which pycalphad itself ignores)."""
     from pycalphad.core.utils import filter_phases, unpack_species
     comps = [e.upper() for e in elements] + ["VA"]
-    ph = filter_phases(db, unpack_species(db, comps))
+    els = {e.upper() for e in elements} - {"VA"}
+    # pycalphad keeps a phase whose sublattices only hold vacancies here (B2_BCC (CR,NI,VA)(CR,NI,VA)(VA) for Fe);
+    # with no atoms it cannot form (and an order-disorder one cannot even be built): left out
+    ph = [p for p in filter_phases(db, unpack_species(db, comps))
+          if any(els & {str(c).upper() for c in getattr(sp, "constituents", {})}
+                 for subl in db.phases[p].constituents for sp in subl)]
+    if reject:
+        rej = set(rejected_phases(db))
+        ph = [p for p in ph if p not in rej]
     if include:
         ph = [p for p in ph if p in {i.upper() for i in include}]
     if exclude:
@@ -103,7 +137,7 @@ def plot_binary(tdb: str, elements: Sequence[str], out_png: str, tmin_c: float =
 
     db = load_db(tdb)
     a, b = [e.upper() for e in elements] if keep_order else sorted(e.upper() for e in elements)
-    ph = list(phases) if phases else phases_for(db, [a, b], exclude=exclude_phases)
+    ph = list(phases) if phases else phases_for(db, [a, b], exclude=exclude_phases, reject=True)
     tlo, thi = (tmin_c + KELVIN, tmax_c + KELVIN) if units.upper() == "C" else (tmin_c, tmax_c)
     fig, ax = plt.subplots(figsize=(6.4, 4.8))
     t0 = time.time()
@@ -144,7 +178,7 @@ def plot_ternary(tdb: str, elements: Sequence[str], temperature: float, out_png:
 
     db = load_db(tdb)
     a, b, c = [e.upper() for e in elements] if keep_order else sorted(e.upper() for e in elements)
-    ph = list(phases) if phases else phases_for(db, [a, b, c], exclude=exclude_phases)
+    ph = list(phases) if phases else phases_for(db, [a, b, c], exclude=exclude_phases, reject=True)
     T = temperature + KELVIN if units.upper() == "C" else temperature
     fig = plt.figure(figsize=(6.4, 5.6))
     ax = fig.add_subplot(projection="triangular")

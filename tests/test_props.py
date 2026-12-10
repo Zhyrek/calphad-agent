@@ -158,7 +158,8 @@ def test_gm_curves_reference_and_common_tangent(tb):
 def test_gm_mix_curves(tb):
     text, _ = call(tb, "phase_property_plot", {
         "tdb": CRNI, "elements": ["CR", "NI"], "prop": "GM_MIX", "temperature": 1000, "temperature_unit": "C",
-        "show_all_points": True})
+        "show_all_points": True,          # the ordered phases too (the TDB rejects them by default)
+        "phases": ["LIQUID", "FCC_A1", "BCC_A2", "HCP_A3", "CRNI2", "L12_FCC", "B2_BCC"]})
     df = pd.read_csv(_path(tb, text, "CSV"))
     liq = df[df.phase == "LIQUID"]["GM_MIX [J/mol]"]
     assert (liq < 1e-6).all() and liq.min() < -5000

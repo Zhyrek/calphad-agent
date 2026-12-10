@@ -299,24 +299,31 @@ def _content_key(tdb: str, item: Item, settings: Dict) -> str:
     h = hashlib.sha256(text.encode())
     h.update(json.dumps([list(item.elements), item.T_c, settings], sort_keys=True).encode())
     h.update(b"mapping-check-1")        # diagrams made before the mapping check are not reused
+    h.update(b"phases-2")               # nor those made with the older phase list / disordered-state names
     return h.hexdigest()
 
 
 def _task(label: str, tdb: str, item: Item, png: str, s: Dict) -> Dict:
+    from .calc import get_db
+    from .diagrams import phases_for
     els = list(item.elements)
+    # every phase (DEFAULT_COMMAND REJECT_PHASE ignored, as pycalphad and the standalone script do): versions and
+    # sources are compared like for like, whatever REJECT_PHASE each keeps or a merge decision dropped
+    phases = phases_for(get_db(tdb), els)
     title = f"{label}: " + "–".join(e.capitalize() for e in els)
     if item.T_c is None:
         kw = dict(tdb=tdb, elements=els, right=els[1], out_png=png, tmin=s["tmin_c"], tmax=s["tmax_c"],
                   temperature_unit="C", composition_step=s["x_step"], temperature_step=s["t_step"], tielines=0,
-                  style="shaded", title=title, formats=[], time_limit_s=0.9 * s["timeout"])
+                  style="shaded", title=title, formats=[], time_limit_s=0.9 * s["timeout"], phases=phases)
     else:
         kw = dict(tdb=tdb, elements=els, corners=dict(zip(("left", "right", "top"), els)), temperature=item.T_c,
                   temperature_unit="C", out_png=png, composition_step=s["tern_step"], tielines=0, style="shaded",
-                  formats=[], time_limit_s=0.9 * s["timeout"], title=f"{title}  {item.T_c:g} °C")
+                  formats=[], time_limit_s=0.9 * s["timeout"], title=f"{title}  {item.T_c:g} °C", phases=phases)
     return {"name": f"{label} {item.name}", "kind": "map", "kwargs": kw}
 
 
 FORCE_TOL_T, FORCE_TOL_X = 0.5, 1e-3        # a forced replot of an "exact" change must not move invariants more
+BOUNDARY_TOL = 0.01         # a phase boundary moved more than this (mole fraction; binary: T counted as T / 500 K)
 
 
 def force_matcher(force) -> Callable[[Sequence[str]], bool]:
@@ -470,6 +477,25 @@ def compare_invariants(old: List[Dict], new: List[Dict], els: Sequence[str], ter
     return rows
 
 
+def _boundary_shift(ro: Dict, rn: Dict, it: "Item", ren_old: Dict[str, str], ren_new: Dict[str, str]
+                    ) -> Tuple[float, int]:
+    """(max distance between corresponding ZPF lines of two mapped diagrams, boundary sets in one only) from their
+    _boundaries.csv files (combine.boundary_distance); (nan, 0) if a file is missing."""
+    from .combine import boundary_distance, line_arrays
+
+    def csv(r):
+        return str(Path(r["png"]).with_name(Path(r["png"]).stem + "_boundaries.csv"))
+    try:
+        tern = it.T_c is not None
+        La = line_arrays(csv(ro), list(it.elements), tern, ren_old or None)
+        Lb = line_arrays(csv(rn), list(it.elements), tern, ren_new or None)
+        if not La and not Lb:
+            return math.nan, 0
+        return boundary_distance(La, Lb, tern)
+    except Exception:  # noqa: BLE001 - a measure, never a reason to fail the run
+        return math.nan, 0
+
+
 # =============================================================================================== steps
 @dataclass
 class Step:
@@ -483,6 +509,10 @@ class Step:
     forced_inv: Dict[str, List[Dict]] = field(default_factory=dict)
     forced_kind: Dict[str, str] = field(default_factory=dict)
     zero_g: List[str] = field(default_factory=list)            # end-members with no G (pycalphad 0): stable or not
+    # item name -> (max boundary shift, boundary sets in one diagram only): the ZPF lines compared directly
+    # (combine.boundary_distance; binary: mole fraction and T / 500 K), so a moved boundary with no moved invariant
+    # (e.g. a gamma loop growing) is seen
+    boundary: Dict[str, Tuple[float, int]] = field(default_factory=dict)
     tdb: Any = None                                             # tdbdiff.TdbDiff: the TDB lines that changed
 
     def forced_shift(self, name: str) -> Tuple[float, float, bool]:
@@ -518,6 +548,11 @@ class Step:
 
     def n_compared(self) -> int:
         return sum(len(rs) for rs in self.inv.values())
+
+    def boundary_moved(self, tol: float = BOUNDARY_TOL) -> List[Tuple[str, float, int]]:
+        """[(item, max shift, boundary sets in one diagram only)] of the subsystems whose boundaries moved."""
+        return sorted([(n, d, u) for n, (d, u) in self.boundary.items() if u or (math.isfinite(d) and d > tol)],
+                      key=lambda x: -(x[1] if math.isfinite(x[1]) else 0.0))
 
     def biggest(self) -> Optional[Tuple[str, Dict]]:
         cand = [(t, r) for t, r in self.moved() if r["status"] == "moved"]
@@ -581,6 +616,13 @@ def step_line(st: Step, tol_T: float) -> str:
             s += f", largest {_fmt_shift(*b)}"
         elif mv:
             s += f" ({_fmt_shift(*mv[0])})"
+        bm = st.boundary_moved()
+        if bm:
+            s += ("; BOUNDARIES MOVED: " + ", ".join(
+                f"{n} up to {d:.3f}" + (f" ({u} boundary set(s) in one diagram only)" if u else "")
+                for n, d, u in bm[:3]) + " (mole fraction; binary T counted as T/500 K)")
+        elif any(math.isfinite(d) for d, _ in st.boundary.values()):
+            s += f"; boundaries moved <= {max(d for d, _ in st.boundary.values() if math.isfinite(d)):.3f}"
     if st.zero_g:
         s += "\n    no G (pycalphad uses 0): " + "; ".join(st.zero_g)
     if st.forced_items:
@@ -937,6 +979,9 @@ def staged_merge(a_path: str, b_path: str, out_dir: str, *, phase_map=None, subl
                         rename_invariants(ro["invariants"], inv_rename.get(st.old, {})),
                         rename_invariants(rn["invariants"], inv_rename.get(st.new, {})), list(it.elements),
                         it.T_c is not None, tol_K, tol_x)
+                    if target is st.inv:
+                        st.boundary[it.name] = _boundary_shift(ro, rn, it, inv_rename.get(st.old, {}),
+                                                               inv_rename.get(st.new, {}))
     for st in steps:      # end-members without G (pycalphad uses 0): does the phase become stable where mapped?
         done = set()
         for it in sorted(st.items, key=lambda x: (len(x.elements), x.T_c or 0.0)):     # binaries first
