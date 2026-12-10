@@ -49,7 +49,7 @@ import numpy as np  # noqa: E402
 from matplotlib.colors import TwoSlopeNorm  # noqa: E402
 
 from .tdbparse import (TDB, ExpressionError, Function, Piecewise, _key_tuple, _split_commands,  # noqa: E402
-                       parse_tdb, resolve_keyword)
+                       content_problem, parse_tdb, resolve_keyword)
 
 R_GAS = 8.3145
 INTERSTITIALS = {"C", "N", "O", "B", "H"}     # sublattices holding only these (+VA) may be mostly vacant
@@ -83,6 +83,9 @@ THRESHOLDS = {
 
 FIX = {
     "parse_warning": "The line could not be parsed; Thermo-Calc/pycalphad may reject or misread it.",
+    "unterminated_command": "Every TDB command ends with '!'. Add the missing '!' at the end of the command (after "
+                            "its upper temperature limit and N/reference); until then the following command is read "
+                            "as part of it and is lost, and pycalphad cannot load the file.",
     "undefined_function": "Define the missing FUNCTION (typo, or it lives in a unary/other database) or remove the "
                           "reference; pycalphad silently evaluates an undefined function as 0, so the affected phase is "
                           "badly wrong without any error message.",
@@ -312,6 +315,11 @@ def _with_functions(tdb: TDB, raw_names: Sequence[str], nmax: int = 4) -> List[s
 # ---------------------------------------------------------------------------
 def check_syntax(tdb: TDB, text: str, F: Findings) -> None:
     for w in tdb.warnings:
+        if "is not terminated by '!'" in w:
+            sev = "ERROR" if "swallowed" in w else "WARNING"
+            m = re.match(r"line (\d+)", w)
+            F.add(sev, "syntax", "unterminated_command", w, line=int(m.group(1)) if m else None)
+            continue
         sev = "ERROR" if w.startswith("CONSTITUENT for undefined phase") else "WARNING"
         code = "constituent_undefined_phase" if sev == "ERROR" else "parse_warning"
         F.add(sev, "syntax", code, w)
@@ -1423,6 +1431,9 @@ def run_checks(tdb_path: str, elements: Optional[Sequence[str]] = None, checks: 
         raise ValueError(f"unknown check(s) {bad}; valid: {list(ALL_CHECKS)}")
     text = Path(tdb_path).read_text(encoding="utf-8", errors="replace")
     tdb = parse_tdb(tdb_path)
+    why = content_problem(text, tdb)
+    if why:
+        raise ValueError(f"{Path(tdb_path).name} is not a TDB database: {why}")
     tmax = float(tmax) if tmax else default_tmax(tdb)
     tmin = float(tmin)
     all_els = tdb.real_elements

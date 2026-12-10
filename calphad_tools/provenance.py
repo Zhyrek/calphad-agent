@@ -509,11 +509,15 @@ def parse_steps(spec: Optional[str], since: Optional[int], n: int) -> List[int]:
         for part in str(spec).replace(" ", "").split(","):
             if not part:
                 continue
-            if "-" in part:
-                a, b = part.split("-", 1)
-                sel |= set(range(int(a or 1), int(b or n) + 1))
+            m = re.fullmatch(r"#?(\d*)-#?(\d*)|#?(\d+)", part)
+            if not m:
+                raise ValueError(f"steps {spec!r}: {part!r} is not a call number or range; steps look like "
+                                 f"'3-7,9' (call numbers from session_log)")
+            if m.group(3):
+                sel.add(int(m.group(3)))
             else:
-                sel.add(int(part))
+                a, b = int(m.group(1) or 1), int(m.group(2) or n)
+                sel |= set(range(min(a, b), max(a, b) + 1))       # '7-3' means 3-7
         idx &= sel
     if since:
         idx = {i for i in idx if i >= int(since)}

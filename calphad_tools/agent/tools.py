@@ -173,6 +173,7 @@ class ToolBox:
         self.path_hint = ""                           # appended to the refusal (how to allow more)
         self.tracebacks = True                        # error replies end with a short traceback
         self.last_traceback = ""
+        self._notes_tls = threading.local()           # per thread: notes of the running tool call(s) (_note)
         self._register_all()
 
     # ------------------------------------------------------------------ utils
@@ -277,6 +278,15 @@ class ToolBox:
         Never substitutes a different file: a miss raises with 'did you mean' candidates."""
         path = self.p(name)
         if os.path.exists(path):
+            try:                                     # case-insensitive file systems (macOS, Windows)
+                real = os.path.basename(path)
+                if os.path.isfile(path) and real not in os.listdir(os.path.dirname(path) or "."):
+                    actual = [f for f in os.listdir(os.path.dirname(path) or ".") if f.lower() == real.lower()]
+                    if actual:
+                        path = os.path.join(os.path.dirname(path), actual[0])
+                        self._note(f"note: {name!r} matched case-insensitively: {self.rel(path)}")
+            except OSError:
+                pass
             return self.check_path(path)
         if not os.path.isabs(name):                  # a file this session wrote: <out>/name, or "out/..." given
             parts = Path(name).parts                   # relative to the output folder's parent
@@ -292,6 +302,8 @@ class ToolBox:
             dbs = [h for h in files if Path(h).suffix.lower() in self._DB_EXTS]
             hits = [h for h in dbs if Path(h).stem == base] or [h for h in dbs if Path(h).stem.lower() == base.lower()]
         if len(hits) == 1:
+            if Path(hits[0]).name != base and Path(hits[0]).stem != base:
+                self._note(f"note: {name!r} matched case-insensitively: {self.rel(hits[0])}")
             return self.check_path(hits[0])
         if len(hits) > 1:
             raise FileNotFoundError(f"{name} is ambiguous: {[self.rel(h) for h in hits]} - give the relative path")
@@ -430,8 +442,12 @@ class ToolBox:
         bad = self._check_args(name, args)
         if bad:
             return bad, [], True
+        from ..tdb_lint import collect
+        self._note_stack().append([])
         try:
-            text, images = t.fn(**args)
+            with collect() as loaded:
+                text, images = t.fn(**args)
+            text = self._with_notes(text, t, args, loaded)
             if len(text) > self.max_chars:
                 # keep the conversation small: the full reply goes to a file the model can read in parts
                 full = self.out / ".tool_outputs" / f"{len(self.call_log) + 1:04d}_{name}.txt"
@@ -451,13 +467,58 @@ class ToolBox:
             return f"TypeError: {e}" + self._tb_tail(), [], True
         except Exception as e:  # noqa: BLE001 - report every failure back to the model
             return f"{type(e).__name__}: {e}" + self._tb_tail(), [], True
+        finally:
+            self._note_stack().pop()
+
+    def _note_stack(self) -> List[List[str]]:
+        st = getattr(self._notes_tls, "stack", None)
+        if st is None:
+            st = self._notes_tls.stack = []
+        return st
+
+    def _note(self, line: str) -> None:
+        """A line for the result of the running tool call (e.g. how a file name was resolved)."""
+        st = self._note_stack()
+        if st and line not in st[-1]:
+            st[-1].append(line)
+
+    def _with_notes(self, text: str, t: "Tool", args: Dict, loaded: List[str]) -> str:
+        """The result text with the call's notes and the lint warnings of the databases it loaded (undefined
+        functions, temperatures outside the TDB's range; see tdb_lint) in front."""
+        lines = list(self._note_stack()[-1]) if self._note_stack() else []
+        from ..tdb_lint import NO_LINT_TOOLS
+        if loaded and t.spec.name not in NO_LINT_TOOLS:
+            from ..tdb_lint import note_for_call
+            import inspect
+            try:
+                p_ = inspect.signature(t.fn).parameters.get("temperature_unit")
+                unit = p_.default if p_ is not None and isinstance(p_.default, str) else None
+            except (TypeError, ValueError):
+                unit = None
+            lines += note_for_call(loaded, args, unit)
+        if not lines:
+            return text
+        if text.lstrip().startswith("{"):                 # a JSON reply stays JSON: the notes become a key
+            try:
+                obj = json.loads(text)
+            except ValueError:
+                obj = None
+            if isinstance(obj, dict):
+                return self.j({"notes": lines, **obj})
+        return "\n".join(lines) + "\n" + text
 
     def _tb_tail(self) -> str:
         """The traceback appended to an error reply (off for the MCP server: the first line is what helps an agent;
         the full traceback goes to its log instead)."""
         tb = traceback.format_exc(limit=3)
         self.last_traceback = tb
-        return "\n" + tb[-1500:] if self.tracebacks else ""
+        if not self.tracebacks:
+            return ""
+        # only the frames: the exception's message is already the reply's first line (repeating it doubled long
+        # messages, e.g. the quantity-syntax help or a nested tool's argument schema in rerun_call)
+        import sys
+        frames = "".join(traceback.format_tb(sys.exc_info()[2], limit=3))
+        return "\nTraceback (most recent call last):\n" + frames[-1500:].rstrip("\n") if frames else ""
 
     def _flux_defaults(self) -> Dict[str, Any]:
         """FluxSettings defaults from [hpc] (agent config) and the Flux detection (cores per node, --bank form)."""
@@ -661,7 +722,11 @@ class ToolBox:
                 raise ValueError(f"{Path(fp).name} is a binary file ({len(raw):,} bytes), not text - not read "
                                  f"(its bytes would only fill the conversation)")
             text = raw.decode("utf-8", errors="replace")
-            start = max(0, int(start or 0))
+            if int(start or 0) < 0 or (length is not None and int(length) < 0):
+                raise ValueError(f"start and length must be >= 0 (got start={start}, length={length})")
+            start = int(start or 0)
+            if start and start >= len(text):
+                raise ValueError(f"start={start:,} is past the end of {Path(fp).name} ({len(text):,} characters)")
             part = text[start:start + int(length)] if length else text[start:]
             head = (f"[characters {start:,}-{start + len(part):,} of {len(text):,}]\n"
                     if start or (length and len(part) < len(text) - start) else "")
