@@ -134,6 +134,8 @@ def get_db(path: str, fresh: bool = False):
     The returned object is shared: treat it as read-only.  ``fresh=True`` returns a private, uncached copy
     (use it when you intend to modify the database)."""
     p = str(Path(path).resolve())
+    from .tdb_lint import note_loaded
+    note_loaded(p)                      # lint-before-compute warnings of the running tool call (tdb_lint)
     if fresh or not _ENABLED:
         return _read(p)
     key = file_key(p)

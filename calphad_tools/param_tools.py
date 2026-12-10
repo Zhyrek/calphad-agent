@@ -1395,7 +1395,8 @@ def sensitivity(tdb: str, out_prefix: str, parameters=None, phase: Optional[str]
     use_map = bool(invariants or boundary_temperatures)
     if use_map or properties:
         if not elements:
-            raise ValueError("elements are needed for invariants / boundaries / properties")
+            elements = _infer_elements(tdb, conditions if properties else None, fps, 2 if use_map else None)
+            notes.append(f"elements not given: using {elements}")
         if use_map and (len(elements) != 2 or tmin is None or tmax is None):
             raise ValueError("invariants / boundary_temperatures need a binary (2 elements) and tmin, tmax")
         off = KELVIN if str(temperature_unit).upper().startswith("C") else 0.0
@@ -1470,7 +1471,8 @@ def sensitivity(tdb: str, out_prefix: str, parameters=None, phase: Optional[str]
         correlation_plot(fis["corr"], fps, cpng)
         files["correlation_png"] = cpng
     elif len(D) > 1:
-        fis = {"warnings": jacobian_degeneracy({k: val for k, val in D.items() if not k.startswith("NLL")}, fps)}
+        fis = {"warnings": jacobian_degeneracy({k: val for k, val in D.items() if not k.startswith("NLL")}, fps,
+                                               base=base)}
     text += summary_lines(D, base, fps)
     if fis:
         if "text" in fis:
@@ -1496,14 +1498,79 @@ def _write_rows(path: str, rows: List[Dict]) -> str:
     return path
 
 
+NOISE_REL = 1e-7     # |dQ per typical change| below NOISE_REL * max(|Q|, 1): finite-difference noise, i.e. zero
+
+
+def _noise_level(base_value) -> float:
+    try:
+        b = abs(float(base_value))
+    except (TypeError, ValueError):
+        b = 0.0
+    return NOISE_REL * max(b if math.isfinite(b) else 0.0, 1.0)
+
+
+def _effects(D: Dict[str, np.ndarray], fps: Sequence[FreeParam], base: Optional[Dict[str, float]] = None):
+    """quantity -> effect of a typical change of each parameter, with numerical noise set to 0 (NaN kept)."""
+    typ = np.array([f.typ for f in fps])
+    out = {}
+    for qn, d in D.items():
+        eff = np.asarray(d, float) * typ
+        if base is not None:
+            with np.errstate(invalid="ignore"):
+                eff = np.where(np.abs(eff) <= _noise_level(base.get(qn)), 0.0, eff)
+        out[qn] = eff
+    return out
+
+
+def _infer_elements(tdb: str, conditions: Optional[Dict], fps: Sequence[FreeParam], n_binary: Optional[int]):
+    """Elements of a sensitivity calculation when the call gives none: the database's elements if their number
+    fits (all but the balance in the X(EL) conditions, or a binary), else those of the varied parameters."""
+    from .tdbparse import parse_param_name, parse_tdb
+    all_els = parse_tdb(tdb).real_elements
+    xs = []
+    for k in (conditions or {}):
+        m = re.fullmatch(r"(?:[XW]\()?([A-Z][A-Z]?)\)?", str(k).upper().replace(" ", ""))
+        if m and m.group(1) in all_els:
+            xs.append(m.group(1))
+    want = n_binary or (len(xs) + 1 if xs else None)
+    if want and len(all_els) == want:
+        return all_els
+    from_params = set(xs)
+    for f in fps:
+        try:
+            key = parse_param_name(f.target)[0]
+            from_params |= {s for sl in key.constituents for s in sl if s in all_els}
+        except (ValueError, IndexError):
+            pass
+    if want and len(from_params) == want:
+        return sorted(from_params)
+    what = ("the binary's two elements" if n_binary else
+            "every component incl. the balance element" + (f" (conditions give {', '.join(xs)})" if xs else ""))
+    example = all_els[:2] if n_binary else (xs + ["<balance element>"] if xs else all_els[:3])
+    raise ValueError(f"elements are needed for invariants / boundaries / properties: give {what}, e.g. "
+                     f"elements={example}; the database has {all_els}")
+
+
 def summary_lines(D: Dict[str, np.ndarray], base: Dict[str, float], fps: Sequence[FreeParam],
                   top: int = 4) -> List[str]:
     L = ["dQ per typical parameter change (1000 J/mol constant, 1 J/mol/K T term, 0.1 TLNT ...):"]
+    eff_all = _effects(D, fps, base)
+    flat = []
     for qn, d in list(D.items())[:40]:
-        eff = d * np.array([f.typ for f in fps])
-        order = np.argsort(-np.nan_to_num(np.abs(eff), nan=-1))[:top]
+        eff = eff_all[qn]
         b = base.get(qn)
-        L.append(f"  {qn} = {b:.6g}: " + ", ".join(f"{fps[i].label} {eff[i]:+.4g}" for i in order))
+        if np.all(eff == 0):
+            flat.append(qn)
+            L.append(f"  {qn} = {b:.6g}: not changed by any parameter (|dQ| < {_noise_level(b):.1g} per typical "
+                     "change: numerical noise only)")
+            continue
+        order = [i for i in np.argsort(-np.nan_to_num(np.abs(eff), nan=-1)) if eff[i] != 0][:top]
+        L.append(f"  {qn} = {b:.6g}: " + ", ".join(f"{fps[i].label} {eff[i]:+.4g}" for i in order)
+                 + (" (others 0)" if np.count_nonzero(eff) < min(top, len(eff)) else ""))
+    if flat and len(flat) == min(len(D), 40):
+        L.append("  no requested quantity depends on these parameters here (e.g. a single-phase point, where phase "
+                 "fractions and compositions are fixed by the mass balance): choose a two-phase point, a phase "
+                 "boundary (boundary_temperatures) or a property such as GM / MU(EL) / DF(PHASE)")
     if len(D) > 40:
         L.append(f"  ... {len(D) - 40} more quantities in the CSV")
     return L
@@ -1551,19 +1618,50 @@ def fisher_analysis(J: np.ndarray, fps: Sequence[FreeParam], corr_warn: float = 
             "text": text, "cond": cond}
 
 
-def jacobian_degeneracy(D: Dict[str, np.ndarray], fps: Sequence[FreeParam], cos_warn: float = 0.995) -> List[str]:
+def jacobian_degeneracy(D: Dict[str, np.ndarray], fps: Sequence[FreeParam], cos_warn: float = 0.995,
+                        base: Optional[Dict[str, float]] = None) -> List[str]:
+    """Parameters whose effects on all quantities are (anti)proportional, one warning per group of them.
+    With ``base`` (quantity values), effects below the finite-difference noise count as 0 (no warning from
+    noise, e.g. at a single-phase point where nothing depends on the parameters)."""
     if not D:
         return []
-    M = np.array([np.nan_to_num(v) for v in D.values()]) * np.array([f.typ for f in fps])
+    eff = _effects(D, fps, base)
+    M = np.nan_to_num(np.array([eff[k] for k in D]))
+    M = M[np.any(M != 0, axis=1)] if base is not None else M    # quantities no parameter changes carry no info
+    if M.shape[0] < 2:
+        return []
     norms = np.linalg.norm(M, axis=0)
-    out = []
-    for i in range(len(fps)):
-        for j in range(i + 1, len(fps)):
-            if norms[i] > 0 and norms[j] > 0 and len(D) > 1:
+    n = len(fps)
+    parent = list(range(n))
+
+    def find(i):
+        while parent[i] != i:
+            parent[i] = parent[parent[i]]
+            i = parent[i]
+        return i
+    cos: Dict[Tuple[int, int], float] = {}
+    for i in range(n):
+        for j in range(i + 1, n):
+            if norms[i] > 0 and norms[j] > 0:
                 c = float(M[:, i] @ M[:, j] / norms[i] / norms[j])
                 if abs(c) >= cos_warn:
-                    out.append(f"{fps[i].label} and {fps[j].label} shift all requested quantities almost "
-                               f"proportionally (cos = {c:+.4f}): they cannot be separated by these quantities")
+                    cos[(i, j)] = c
+                    parent[find(j)] = find(i)
+    groups: Dict[int, List[int]] = {}
+    for i in range(n):
+        if any(i in k for k in cos):
+            groups.setdefault(find(i), []).append(i)
+    out = []
+    for g in groups.values():
+        if len(g) == 2:
+            c = cos[(g[0], g[1])]
+            out.append(f"{fps[g[0]].label} and {fps[g[1]].label} shift all requested quantities almost "
+                       f"proportionally (cos = {c:+.4f}): they cannot be separated by these quantities")
+        else:
+            cs = [abs(c) for (i, j), c in cos.items() if i in g and j in g]
+            out.append(f"{', '.join(fps[i].label for i in g)} shift all requested quantities almost proportionally "
+                       f"(|cos| >= {min(cs):.4f} for {len(cs)} pairs): these {len(g)} parameters cannot be separated "
+                       f"by these quantities")
     return out
 
 
@@ -2031,7 +2129,10 @@ def register(tb) -> None:  # noqa: C901 - flat list of tool definitions
             "boundary X at given T (elements, tmin, tmax, invariants / boundary_temperatures), or equilibrium "
             "properties at one condition point (conditions + properties). CSV + tornado plot.",
             {"tdb": S, "parameters": PARAMS, "phase": S, "datasets_dir": S, "phase_models": S, "data_weights": OBJ,
-             "elements": STRS, "tmin": N, "tmax": N, "temperature_unit": UNIT, "invariants": B,
+             "elements": {**STRS, "description": "all components incl. the balance element (needed for maps and "
+                                                 "properties; inferred when the TDB, the X(EL) conditions or the "
+                                                 "varied parameters fix them)"},
+             "tmin": N, "tmax": N, "temperature_unit": UNIT, "invariants": B,
              "boundary_temperatures": NUMS,
              "conditions": {**OBJ, "description": "e.g. {\"T\": 1200, \"X(CR)\": 0.3}"},
              "properties": {**STRS, "description": "pycalphad properties, e.g. NP(FCC_A1), X(FCC_A1,CR), HM"},

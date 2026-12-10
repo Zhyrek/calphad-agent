@@ -435,8 +435,15 @@ def register(tb) -> None:
         if tdb:
             from .calc import get_db
             db = get_db(tb._find_tdb(tdb))
+            known = sorted(e for e in db.refstates if e not in ("VA", "/-"))
+            unknown = [e for e in els if e not in db.refstates]
+            if unknown:
+                raise ValueError(f"unknown element(s) {unknown}: not in {Path(tdb).name} (elements: {known})")
             masses = {e: float(db.refstates[e]["mass"]) for e in els}
         else:
+            unknown = [e for e in els if e not in ATOMIC_MASS]
+            if unknown:
+                raise ValueError(f"unknown element(s) {unknown}: give element symbols (e.g. CR, NI, FE)")
             masses = {e: ATOMIC_MASS[e] for e in els}
         scale = 100.0 if from_unit.endswith("%") else 1.0
         vals = {e: x / scale for e, x in comp.items()}

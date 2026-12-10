@@ -40,8 +40,11 @@ def tdb_info(tdb: str) -> Dict:
     if Path(tdb).suffix.lower() == ".dat":          # ChemSage/FactSage: summarise pycalphad's reading of it
         from .dbformats import dat_info
         return dat_info(tdb)
-    from .tdbparse import parse_tdb
+    from .tdbparse import content_problem, parse_tdb
     raw = parse_tdb(tdb)
+    why = content_problem(Path(tdb).read_text(encoding="utf-8", errors="replace"), raw)
+    if why:
+        raise ValueError(f"{Path(tdb).name} is not a TDB database: {why}")
     phases = {}
     for nm, ph in raw.phases.items():
         tds = [t.kind.lower() for t in raw.phase_typedefs(ph) if t.kind != "SEQ"]
@@ -59,7 +62,30 @@ def tdb_info(tdb: str) -> Dict:
             "n_functions": len(raw.functions), "temperature_limits": raw.temp_limits,
             "assessed_subsystems (parameter count)": dict(sorted(systems.items())),
             "header_comments": [c for c in raw.header_comments if c.strip("$ -")][:25],
-            "parse_warnings": raw.warnings[:20]}
+            "parse_warnings": (raw.warnings + _tdb_problems(raw))[:20]}
+
+
+def _tdb_problems(raw) -> List[str]:
+    """Problems pycalphad passes over silently: parameters of undefined phases (ignored) and references to
+    undefined functions (evaluated as 0).  check_tdb has the full diagnosis."""
+    out: List[str] = []
+    orphans: Dict[str, List[str]] = {}
+    for p in raw.parameters:
+        if p.key.phase not in raw.phases:
+            orphans.setdefault(p.key.phase, []).append(p.raw_name)
+    for ph, names in sorted(orphans.items()):
+        out.append(f"{len(names)} parameter(s) for phase {ph}, which has no PHASE command, are ignored: "
+                   + ", ".join(names[:4]) + (" ..." if len(names) > 4 else ""))
+    users: Dict[str, List[str]] = {}
+    for owner, expr in ([(f"FUNCTION {f.name}", f.expr) for f in raw.functions.values()]
+                        + [(p.raw_name, p.expr) for p in raw.parameters]):
+        for sym in expr.symbols():
+            if sym not in raw.functions and sym != "R":
+                users.setdefault(sym, []).append(owner)
+    for sym, us in sorted(users.items()):
+        out.append(f"undefined function {sym} referenced by {', '.join(us[:3])}{' ...' if len(us) > 3 else ''} "
+                   "(pycalphad evaluates it as 0; run check_tdb)")
+    return out
 
 
 def _cond_values(key: str, val) -> List[float]:

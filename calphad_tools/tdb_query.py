@@ -538,16 +538,37 @@ def mode_typedefs(tdb: TDB, phases, max_rows: int, T: Text):
             "undefined_codes": [{"file": tdb.name, "code": c, "phase": nm} for c, nm in undefined]}
 
 
+def _added_for(add_constituents, nm: str, phases: Sequence[str]) -> Dict:
+    """add_constituents of one phase: {sublattice: [species]} (for every phase) or {PHASE: {sublattice: [...]}}."""
+    if not add_constituents:
+        return {}
+    if not isinstance(add_constituents, dict):
+        raise ValueError("add_constituents must be an object {sublattice (0-based): [species]} or "
+                         "{PHASE: {sublattice: [species]}}")
+    if all(isinstance(v, dict) for v in add_constituents.values()):
+        per = {_norm(k): v for k, v in add_constituents.items()}
+        unknown = [k for k in per if k not in {_norm(p) for p in phases}]
+        if unknown:
+            raise ValueError(f"add_constituents: phase(s) {unknown} are not in phases {list(phases)}")
+        return per.get(nm, {})
+    bad = [k for k in add_constituents if not re.fullmatch(r"\s*\d+\s*", str(k))]
+    if bad:
+        raise ValueError(f"add_constituents: keys must be 0-based sublattice numbers, e.g. {{\"1\": [\"NI\"]}}, or "
+                         f"phase names with such an object each, e.g. {{\"{nm}\": {{\"1\": [\"NI\"]}}}}; got {bad}")
+    return add_constituents
+
+
 def mode_missing(tdb: TDB, phases, elements, add_constituents, max_rows: int, T: Text):
     if not phases:
-        raise ValueError("mode 'missing_endmembers' needs phases")
+        raise ValueError("mode 'missing_endmembers' needs `phases` (the phase(s) whose end-members to list); "
+                         f"phases in {tdb.name}: {', '.join(sorted(tdb.phases))}")
     view = _empty_view(tdb)
     rows = []
     for nm in _phase_filter(tdb, phases):
         ph = tdb.phases[nm]
         cons = [list(sl) for sl in ph.constituents]
         added = []
-        for k, sps in (add_constituents or {}).items():
+        for k, sps in _added_for(add_constituents, nm, phases).items():
             i = int(k)
             if not 0 <= i < len(cons):
                 raise ValueError(f"add_constituents: {nm} has sublattices 0..{len(cons) - 1} (0-based), got {k}")
@@ -748,6 +769,12 @@ def query(tdbs: Sequence[str], mode: str = "phase", phases: Optional[Sequence[st
         for i, t in enumerate(parsed):
             if i:
                 T.add("")
+            missing = [p for p in dict.fromkeys(_norm(x) for x in (phases or [])) if p not in t.phases]
+            if missing and len(missing) < len(set(_norm(x) for x in phases)):     # all missing: _phase_filter raises
+                close = {p: difflib.get_close_matches(p, list(t.phases), n=3) for p in missing}
+                T.add(f"NOTE: no phase {', '.join(missing)} in {t.name}"
+                      + "".join(f" ({p}: similar {', '.join(c)})" for p, c in close.items() if c)
+                      + f"; phases: {', '.join(sorted(t.phases))}")
             if mode == "phase":
                 merge(mode_phase(t, phases, elements, expand_functions, group_by, max_rows, T))
             elif mode == "element":
@@ -1119,14 +1146,16 @@ def register(tb) -> None:
             "expand_functions), element (every parameter with the element(s)), collisions (keys in several TDBs; "
             "identical / numerically equal / differs, shared phases and functions), functions (definitions, users, "
             "undefined), typedefs, formula_unit (atoms/fu, sum 1?, proportional k across TDBs), "
-            "missing_endmembers (G absent; add_constituents {sublattice 0-based: [EL]}). Short text; full tables "
+            "missing_endmembers (needs phases; G absent; add_constituents {sublattice 0-based: [EL]}). Short text; "
+            "full tables "
             "with output (.xlsx/.csv).",
             {"tdb": {"anyOf": [S, STRS], "description": "file, or a list for collisions/formula_unit"},
              "phases": STRS, "elements": STRS,
              "mode": {**S, "enum": list(MODES)},
              "expand_functions": {"type": "boolean", "description": "inline every FUNCTION (piecewise in T)"},
              "group_by": {**S, "enum": ["phase", "type", "elements"]},
-             "add_constituents": {"type": "object", "description": "missing_endmembers: {sublattice: [species]}"},
+             "add_constituents": {"type": "object", "description": "missing_endmembers: {sublattice: [species]} "
+                                                                  "or {PHASE: {sublattice: [species]}}"},
              "output": {**S, "description": ".xlsx or .csv for the full tables"},
              "max_rows": {"type": "integer", "description": "rows shown in the reply (default 20)"}},
             ["tdb"])

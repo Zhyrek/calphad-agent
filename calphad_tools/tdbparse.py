@@ -574,6 +574,8 @@ def parse_piecewise(text: str, tlow_default: float = 298.15,
             break
     if cur_expr is not None:  # no terminating N (malformed but seen in the wild)
         ranges.append((lo, thigh_default, cur_expr or "0"))
+    for _, _, e in ranges:      # refuse what cannot be evaluated now, not in the first tool that tokenizes it
+        compile_expr(e)
     return Piecewise(ranges, reference)
 
 
@@ -918,6 +920,80 @@ def _split_commands_ex(text: str) -> Tuple[List[str], List[str], List[str], List
     return cmds, header, trail, comments
 
 
+_CMD_START_RE = {
+    "PARAMETER": re.compile(r"^\S+\s+[A-Za-z0-9_]+\s*\("),
+    "FUNCTION": re.compile(r"^\S+\s+\S+\s+([-+]?[\d.]|,)"),
+    "PHASE": re.compile(r"^\S+\s+\S+\s+\S+\s+\d"),
+    "CONSTITUENT": re.compile(r"^\S+\s+\S+\s*:"),
+    "ELEMENT": re.compile(r"^\S+\s+\S+\s+\S+"),
+    "SPECIES": re.compile(r"^\S+\s+\S+\s+\S+"),
+    "TYPE_DEFINITION": re.compile(r"^\S+\s+\S+\s+\S+"),
+}
+# commands whose body may legitimately run over lines starting with anything (citations, free text)
+_FREE_TEXT = {"LIST_OF_REFERENCES", "ADD_REFERENCES", "DATABASE_INFO", "ASSESSED_SYSTEMS", "REFERENCE_FILE"}
+
+
+def _cmd_label(kw: str, text: str) -> str:
+    body = " ".join(text.split())
+    if kw == "PARAMETER" and ")" in body:
+        return "PARAMETER " + re.sub(r"\s+", "", body.split(None, 1)[1].split(")", 1)[0] + ")")
+    words = body.split()
+    return " ".join(words[:2])[:60]
+
+
+def unterminated_commands(text: str) -> List[str]:
+    """Warnings for commands not terminated by '!': the next command on a following line is swallowed into the
+    unterminated one (parse_tdb, Thermo-Calc and pycalphad all read them as ONE command), and a command at the
+    end of the file without its '!'.  Each warning names the 1-based line numbers."""
+    out: List[str] = []
+    cur_kw: Optional[str] = None
+    cur_start = 0
+    cur_text: List[str] = []
+    for i, ln in enumerate(text.replace("\r\n", "\n").replace("\r", "\n").split("\n"), 1):
+        if ln.strip().startswith("$"):
+            continue
+        if "$" in ln and ln.count("'") % 2 == 0 and "'" not in ln.split("$", 1)[0]:
+            ln = ln.split("$", 1)[0]
+        parts = ln.split("!")
+        for j, part in enumerate(parts):
+            stripped = part.strip()
+            if stripped:
+                if cur_kw is None and not cur_text:
+                    w = stripped.split()
+                    cur_kw = resolve_keyword(w[0]) or ""
+                    cur_start = i
+                elif j == 0 and cur_start < i and cur_kw and cur_kw not in _FREE_TEXT:
+                    w = stripped.split()
+                    kw2 = resolve_keyword(w[0]) if w[0][:1].isalpha() else None
+                    rx = _CMD_START_RE.get(kw2 or "")
+                    if rx is not None and rx.match(stripped):
+                        out.append(f"line {cur_start}: {_cmd_label(cur_kw, ' '.join(cur_text))} is not terminated "
+                                   f"by '!'; the next command (line {i}: {' '.join(stripped.split())[:60]}) was "
+                                   f"swallowed into it")
+                        cur_kw = None             # report a run of unterminated commands once per command
+                cur_text.append(stripped)
+            if j < len(parts) - 1:
+                cur_kw, cur_text = None, []
+    if cur_text and cur_kw:
+        out.append(f"line {cur_start}: {_cmd_label(cur_kw, ' '.join(cur_text))} is not terminated by '!' "
+                   f"(end of file)")
+    return out
+
+
+def content_problem(text: str, db: Optional["TDB"] = None) -> Optional[str]:
+    """Why a file is not a TDB database at all (empty, binary, no TDB commands), else None."""
+    if not text.strip():
+        return "the file is empty"
+    head = text[:4096]
+    if "\x00" in head or head.count("\ufffd") > max(3, len(head) // 50):
+        return "the file is binary, not TDB text"
+    if db is not None and not (db.elements or db.species or db.functions or db.phases or db.parameters):
+        bad = [w for w in db.warnings if w.startswith("unrecognised command")]
+        return ("no TDB commands (ELEMENT, FUNCTION, PHASE, CONSTITUENT, PARAMETER ...) found"
+                + (f"; first text: {bad[0].split(':', 1)[1].strip()}" if bad else ""))
+    return None
+
+
 # ---------------------------------------------------------------------------
 # References
 # ---------------------------------------------------------------------------
@@ -1086,6 +1162,7 @@ def parse_tdb(path_or_text: str, *, is_text: bool = False, name: str = "") -> TD
                              "Convert it first with convert_database (calculation tools accept .dat directly).")
         text = Path(path).read_text(encoding="utf-8", errors="replace")
     db = TDB(path=path)
+    db.warnings.extend(unterminated_commands(text))
     commands, db.header_comments, trailing, comments = _split_commands_ex(text)
     # first pass: temperature limits (needed for ,, defaults)
     for cmd in commands:
